@@ -176,6 +176,11 @@ const FLAG_FORCED: u32 = 0x55AA;
 const FLAG_HEARING_IMPAIRED: u32 = 0x55AB;
 const FLAG_TEXT_DESCRIPTIONS: u32 = 0x55AD;
 const FLAG_COMMENTARY: u32 = 0x55AF;
+/// A TrackEntry's languages: the legacy ISO 639-2 element and its BCP 47
+/// replacement, which "MUST be used instead" when both are present.
+/// matroskademux posts neither for a track whose codec it cannot map.
+const LANGUAGE: u32 = 0x22B59C;
+const LANGUAGE_BCP47: u32 = 0x22B59D;
 const CUES: u32 = 0x1C53_BB6B;
 const CUE_POINT: u32 = 0xBB;
 const CUE_TIME: u32 = 0xB3;
@@ -739,11 +744,18 @@ pub struct Declaration {
     pub subtitles: Option<Vec<DeclaredSubtitle>>,
 }
 
-/// A subtitle TrackEntry's name and flags. Absent flags are false: the
-/// spec's default for each.
+/// A subtitle TrackEntry's name, codec, language and flags. Absent flags
+/// are false: the spec's default for each.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct DeclaredSubtitle {
     pub name: Option<String>,
+    /// The CodecID as written, e.g. `S_TEXT/WEBVTT`.
+    pub codec_id: String,
+    /// LanguageBCP47, else Language; `und` is no language. A track with
+    /// neither is left without one rather than given the spec's implied
+    /// `eng`: discovery is the authority on languages, and this only fills
+    /// the tracks it could not describe.
+    pub language: Option<String>,
     pub forced: bool,
     /// FlagHearingImpaired, or FlagTextDescriptions: a subtitle track that
     /// describes the picture's sounds is the SDH track by another flag.
@@ -995,15 +1007,20 @@ fn read_subtitle_tracks(data: &[u8]) -> Result<Vec<DeclaredSubtitle>> {
             return Ok(true);
         }
         let (mut ttype, mut track) = (0u64, DeclaredSubtitle::default());
+        let (mut legacy, mut bcp47) = (None, None);
+        // EBML strings may be zero-padded.
+        let string = |v: &[u8]| {
+            let s = String::from_utf8_lossy(v);
+            let s = s.trim_end_matches('\0').trim();
+            (!s.is_empty()).then(|| s.to_string())
+        };
         walk_children(entry, |id, v| {
             match id {
                 TRACK_TYPE => ttype = uint(v),
-                TRACK_NAME => {
-                    // EBML strings may be zero-padded.
-                    let name = String::from_utf8_lossy(v);
-                    let name = name.trim_end_matches('\0').trim();
-                    track.name = (!name.is_empty()).then(|| name.to_string());
-                }
+                TRACK_NAME => track.name = string(v),
+                CODEC_ID => track.codec_id = string(v).unwrap_or_default(),
+                LANGUAGE => legacy = string(v),
+                LANGUAGE_BCP47 => bcp47 = string(v),
                 FLAG_FORCED => track.forced = uint(v) != 0,
                 FLAG_HEARING_IMPAIRED | FLAG_TEXT_DESCRIPTIONS => {
                     track.hearing_impaired |= uint(v) != 0
@@ -1013,6 +1030,7 @@ fn read_subtitle_tracks(data: &[u8]) -> Result<Vec<DeclaredSubtitle>> {
             }
             Ok(true)
         })?;
+        track.language = bcp47.or(legacy).filter(|l| !l.eq_ignore_ascii_case("und"));
         // The same test `mkv_read_index` counts `sub_index` by.
         if ttype == 0x11 {
             out.push(track);
@@ -1993,9 +2011,10 @@ mod tests {
         );
     }
 
-    /// The subtitle TrackEntries' names and flags, in `e{n}` order: a video
-    /// track between them takes no slot, an absent flag is false, and
-    /// FlagTextDescriptions counts as hearing-impaired.
+    /// The subtitle TrackEntries' names, codecs, languages and flags, in
+    /// `e{n}` order: a video track between them takes no slot, an absent flag
+    /// is false, FlagTextDescriptions counts as hearing-impaired, BCP 47
+    /// outranks the legacy language and `und` is none.
     #[test]
     fn subtitle_track_names_and_flags_are_declared_in_key_order() {
         use std::io::Write as _;
@@ -2013,15 +2032,29 @@ mod tests {
                 entry(
                     2,
                     0x11,
-                    &[ebml(TRACK_NAME, b"Forced"), ebml(FLAG_FORCED, &[1])],
+                    &[
+                        ebml(TRACK_NAME, b"Forced"),
+                        ebml(FLAG_FORCED, &[1]),
+                        ebml(LANGUAGE, b"por"),
+                        ebml(LANGUAGE_BCP47, b"pt-BR"),
+                    ],
                 ),
-                entry(3, 0x11, &[ebml(TRACK_NAME, b"English\0\0")]),
+                entry(
+                    3,
+                    0x11,
+                    &[
+                        ebml(TRACK_NAME, b"English\0\0"),
+                        ebml(CODEC_ID, b"S_TEXT/WEBVTT"),
+                        ebml(LANGUAGE_BCP47, b"en"),
+                    ],
+                ),
                 entry(
                     4,
                     0x11,
                     &[
                         ebml(FLAG_TEXT_DESCRIPTIONS, &[1]),
                         ebml(FLAG_COMMENTARY, &[0]),
+                        ebml(LANGUAGE, b"und"),
                     ],
                 ),
             ]
@@ -2040,11 +2073,14 @@ mod tests {
             [
                 DeclaredSubtitle {
                     name: Some("Forced".into()),
+                    language: Some("pt-BR".into()),
                     forced: true,
                     ..Default::default()
                 },
                 DeclaredSubtitle {
                     name: Some("English".into()),
+                    codec_id: "S_TEXT/WEBVTT".into(),
+                    language: Some("en".into()),
                     ..Default::default()
                 },
                 DeclaredSubtitle {

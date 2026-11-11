@@ -44,9 +44,11 @@
 //! without writing, and `finish_scan` consults the column only for roots the
 //! scan neither walked nor found unavailable.
 //! `catalog_files.reprobe_required` is a durable request to refresh an unchanged
-//! file. The depth migration flags ambiguous legacy measurements, and the
+//! file. The depth migration flags ambiguous legacy measurements, the
 //! subtitle-variant migration every file with embedded subtitles, whose probes
-//! predate track names and the forced/hearing-impaired/commentary flags; only a
+//! predate track names and the forced/hearing-impaired/commentary flags, and
+//! the WebVTT migration every file with an "unknown" subtitle track, which the
+//! header may now name (see `scan::apply_declared_subtitles`); only a
 //! successful full probe clears it. Failed refreshes retain the file and flag
 //! for retry. A refresh is metadata-only: the bytes are unchanged, so the hub
 //! keeps their derived facts and extracted subtitles.
@@ -2135,6 +2137,74 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(flagged, ["Subbed.mkv"]);
+    }
+
+    /// Probes that stored an "unknown" subtitle are refreshed once, so the
+    /// header can name Matroska WebVTT; every other file is left alone.
+    #[tokio::test]
+    async fn webvtt_migration_reprobes_only_unknown_subtitles() {
+        use sqlx::Connection as _;
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let config = collection(root.path());
+        let mut old = sqlx::SqliteConnection::connect_with(
+            &SqliteConnectOptions::new()
+                .filename(state.path().join("catalog.db"))
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        sqlx::migrate::Migrator::with_migrations(
+            migrations
+                .iter()
+                .filter(|m| m.version < 9)
+                .cloned()
+                .collect(),
+        )
+        .run_direct(None, &mut old, false)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO catalog_collections(id,media_type,epoch,current_version) VALUES('movies','movies','epoch',1)")
+            .execute(&mut old).await.unwrap();
+        let token = kahawai_core::media::root_token(root.path());
+        for (path, streams, error) in [
+            (
+                "Netflix.mkv",
+                r#"{"subtitles":[{"format":"unknown"},{"format":"unknown"}]}"#,
+                "",
+            ),
+            (
+                "Mixed.mkv",
+                r#"{"subtitles":[{"format":"text","language":"en"},{"format":"unknown"}]}"#,
+                "",
+            ),
+            (
+                "Known.mkv",
+                r#"{"subtitles":[{"format":"pgs","language":"en"}]}"#,
+                "",
+            ),
+            ("Bare.mp4", r#"{}"#, ""),
+            (
+                "Broken.mkv",
+                r#"{"subtitles":[{"format":"unknown"}]}"#,
+                "unreadable",
+            ),
+        ] {
+            sqlx::query("INSERT INTO catalog_files(collection_id,root_token,path_rel,size,mtime_unix,head_xxh3,tail_xxh3,oshash,streams_json,seen_generation,version,error) VALUES('movies',?,?,1,1,1,1,1,?,0,1,?)")
+                .bind(&token).bind(path).bind(streams).bind(error).execute(&mut old).await.unwrap();
+        }
+        old.close().await.unwrap();
+        let catalog = Catalog::open(state.path(), std::slice::from_ref(&config))
+            .await
+            .unwrap();
+        let flagged: Vec<String> = sqlx::query_scalar(
+            "SELECT path_rel FROM catalog_files WHERE reprobe_required=1 ORDER BY path_rel",
+        )
+        .fetch_all(&catalog.db)
+        .await
+        .unwrap();
+        assert_eq!(flagged, ["Mixed.mkv", "Netflix.mkv"]);
     }
 
     #[tokio::test]

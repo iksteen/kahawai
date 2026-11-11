@@ -795,6 +795,15 @@ fn inspect(root: &Path, path: &Path) -> Result<Inspected> {
 /// relies on; when the counts disagree that alignment is in doubt, and a
 /// flag on the wrong track is worse than none, so the streams keep only
 /// what discovery found.
+///
+/// The header also fills what discovery could not say. matroskademux has
+/// no mapping for `S_TEXT/WEBVTT` (the Netflix WEB-DL muxing): the track
+/// arrives as `application/x-subtitle-unknown`, with no language, and was
+/// stored as an unservable "unknown". Its blocks are plain cue text, which
+/// both extraction paths already read as text whatever the caps say, so
+/// naming it `webvtt` is all it takes for the hub to serve it. Only the
+/// Matroska form: WebM's `D_WEBVTT/*` prefixes each payload with the cue's
+/// identifier and settings lines, which extraction would show as text.
 fn apply_declared_subtitles(
     path: &Path,
     streams: &mut [kahawai_core::media::SubtitleStream],
@@ -813,6 +822,12 @@ fn apply_declared_subtitles(
     for (stream, track) in streams.iter_mut().zip(declared) {
         if stream.title.is_none() {
             stream.title = track.name.clone();
+        }
+        if stream.format == "unknown" && track.codec_id == "S_TEXT/WEBVTT" {
+            stream.format = "webvtt".into();
+        }
+        if stream.language.is_none() {
+            stream.language = track.language.clone();
         }
         let flags = SubtitleVariant {
             forced: track.forced,
@@ -2066,6 +2081,54 @@ id: nl, index: 1
         let mut short = vec![stream(None)];
         apply_declared_subtitles(Path::new("x.mkv"), &mut short, &declared);
         assert_eq!(short, [stream(None)]);
+    }
+
+    /// Black Doves S01E04 as discovery described it: matroskademux maps no
+    /// S_TEXT/WEBVTT, so every subtitle came back "unknown" and without a
+    /// language. The header names the codec and the language; it only ever
+    /// fills gaps, and leaves an unknown codec it cannot name unknown.
+    #[test]
+    fn header_names_webvtt_tracks_discovery_could_not() {
+        use kahawai_core::media::SubtitleStream;
+        use kahawai_media::subindex::DeclaredSubtitle;
+        let unknown = SubtitleStream {
+            format: "unknown".into(),
+            ..Default::default()
+        };
+        let srt = SubtitleStream {
+            format: "text".into(),
+            language: Some("nl".into()),
+            ..Default::default()
+        };
+        let declared = |codec: &str, language: &str| DeclaredSubtitle {
+            codec_id: codec.into(),
+            language: Some(language.into()),
+            ..Default::default()
+        };
+        let mut streams = vec![unknown.clone(), unknown.clone(), unknown.clone(), srt];
+        apply_declared_subtitles(
+            Path::new("x.mkv"),
+            &mut streams,
+            &[
+                declared("S_TEXT/WEBVTT", "en"),
+                declared("S_TEXT/WEBVTT", "pt-BR"),
+                declared("S_DVBSUB", "de"),
+                declared("S_TEXT/UTF8", "en"),
+            ],
+        );
+        let got: Vec<(&str, Option<&str>)> = streams
+            .iter()
+            .map(|s| (s.format.as_str(), s.language.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("webvtt", Some("en")),
+                ("webvtt", Some("pt-BR")),
+                ("unknown", Some("de")),
+                ("text", Some("nl")),
+            ]
+        );
     }
 
     #[tokio::test]
