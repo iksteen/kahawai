@@ -296,6 +296,12 @@ impl Enricher {
         } else {
             question
         };
+        let movie = matches!(wanted.as_slice(), [m::EntryKind::Movie]);
+        let question = if provider == "anidb" && movie {
+            format!("film-v1:{}:{question}", input.sources.len())
+        } else {
+            question
+        };
         if !force
             && let Some(cached) = registry
                 .catalogue()
@@ -315,10 +321,9 @@ impl Enricher {
             }
             let needs_cover = matches!(provider, "tmdb" | "tvdb" | "anidb")
                 && kind == "show"
-                && answer
-                    .candidates
-                    .iter()
-                    .any(|c| c.complete && c.record.season_artwork.is_none());
+                && answer.candidates.iter().any(|c| {
+                    c.complete && c.record.namespace != "film" && c.record.season_artwork.is_none()
+                });
             if !needs_cover {
                 return Ok(answer);
             }
@@ -332,7 +337,7 @@ impl Enricher {
             "musicbrainz" => self.catalogue_musicbrainz(input, target.as_ref()).await?,
             "anilist" => self.catalogue_anilist(input, target.as_ref()).await?,
             "anidb" => {
-                self.catalogue_anidb(registry, input, target.as_ref())
+                self.catalogue_anidb(registry, input, target.as_ref(), movie)
                     .await?
             }
             _ => anyhow::bail!("unknown provider"),
@@ -613,9 +618,10 @@ impl Enricher {
         registry: &Registry,
         input: &m::EnrichmentInput,
         target: Option<&m::RecordLink>,
+        movie: bool,
     ) -> Result<m::EnrichmentAnswer> {
         let mut aids = Vec::new();
-        let mut exact = false;
+        let mut hash_hits = Vec::new();
         for hash in input
             .sources
             .iter()
@@ -632,13 +638,18 @@ impl Enricher {
                 .flatten();
             if let Some(hit) = hit {
                 aids.push(hit.aid);
-                exact = true;
+                hash_hits.push(hit);
             }
         }
         aids.sort_unstable();
         aids.dedup();
         if aids.is_empty() {
             if let Some(t) = target {
+                if t.namespace == "film" {
+                    // A film record is qualified by its parent aid. Without a
+                    // current hash we cannot establish a different identity.
+                    return Ok(Default::default());
+                }
                 aids.push(t.external_id.parse()?)
             } else {
                 aids = crate::anime::AnidbTitles::load(&self.http, &self.data_dir)
@@ -658,6 +669,37 @@ impl Enricher {
                 return Err(AniDbPaused(remaining).into());
             }
             let info = crate::anime::anidb_anime_info(&self.http, &self.data_dir, aid).await?;
+            if movie && info.kind == "Movie" && info.episode_count.is_some_and(|n| n > 1) {
+                // A movie collection is never itself evidence of a particular
+                // film. Multiple physical parts must stay one playback source.
+                if unique
+                    && input.sources.len() == 1
+                    && let [hit] = hash_hits.as_slice()
+                    && let Some(eid) = hit.eid
+                    && let Some(film) = info.films.get(&eid)
+                    && hit.epno.as_deref().and_then(|n| n.parse::<u32>().ok()) == Some(film.number)
+                    && let Some(released) = year(&film.airdate)
+                {
+                    let title = format!("{} – {}. {}", info.title, film.number, film.title);
+                    let mut record = base_record(
+                        "anidb",
+                        "film",
+                        &format!("{aid}:{eid}"),
+                        &title,
+                        m::MediaType::Anime,
+                    );
+                    record.year = Some(released);
+                    record.description.release_date = Some(film.airdate.clone());
+                    record.description.artwork = info.artwork.map(|url| vec![url]);
+                    answer.candidates.push(m::EnrichmentCandidate {
+                        complete: true,
+                        record,
+                        strength: 20,
+                        links: vec![],
+                    });
+                }
+                continue;
+            }
             let mut record = base_record(
                 "anidb",
                 "anime",
@@ -683,7 +725,7 @@ impl Enricher {
                     })
                     .collect(),
             );
-            let strength = if unique && exact {
+            let strength = if unique && !hash_hits.is_empty() {
                 20
             } else if unique && input.year.is_none_or(|y| record.year == Some(y)) {
                 10
@@ -1064,6 +1106,11 @@ impl Enricher {
         let Some((anchor, selected)) = &input.selected else {
             return Ok(Default::default());
         };
+        // AnimeLists bridges the parent aid. Its movie mapping can point
+        // to the first film even for copies of the second and third.
+        if selected.provider == "anidb" && selected.namespace == "film" {
+            return Ok(Default::default());
+        }
         let lists = crate::anime::AnimeLists::load(&self.http, &self.data_dir).await?;
         let aids = if selected.provider == "anidb" {
             vec![selected.external_id.parse()?]

@@ -542,10 +542,18 @@ async fn fetch_anime_xml(http: &crate::gate::Http, path: &Path, aid: u32) -> Res
     Ok(text)
 }
 
+pub struct AnidbFilm {
+    pub number: u32,
+    pub title: String,
+    pub airdate: String,
+}
+
 /// What an aid IS, from the per-anime XML: enough to mint a movie item
 /// from a hash identity (HUB-30). Cache-first, ask-once — the same file
 /// the episode-titles path keeps.
 pub struct AnidbAnimeInfo {
+    /// Regular entries in a multi-film Movie record, keyed by AniDB episode ID.
+    pub films: HashMap<u32, AnidbFilm>,
     /// AniDB's own type string: "Movie", "TV Series", "OVA", "Web", …
     pub kind: String,
     pub title: String,
@@ -605,7 +613,36 @@ pub async fn anidb_anime_info(
         .and_then(|n| n.text())
         .and_then(|c| c.parse().ok());
     anyhow::ensure!(!title.is_empty(), "anidb xml for {aid} carries no title");
+    let films = if kind == "Movie" && episode_count.is_some_and(|count| count > 1) {
+        doc.descendants()
+            .filter(|n| n.has_tag_name("episode"))
+            .filter_map(|ep| {
+                let eid = ep.attribute("id")?.parse().ok()?;
+                let epno = ep
+                    .children()
+                    .find(|n| n.has_tag_name("epno") && n.attribute("type") == Some("1"))?;
+                let number = epno.text()?.trim().parse().ok()?;
+                let title = episode_title(ep)?;
+                let airdate = ep
+                    .children()
+                    .find(|n| n.has_tag_name("airdate"))?
+                    .text()?
+                    .to_owned();
+                Some((
+                    eid,
+                    AnidbFilm {
+                        number,
+                        title,
+                        airdate,
+                    },
+                ))
+            })
+            .collect()
+    } else {
+        Default::default()
+    };
     Ok(AnidbAnimeInfo {
+        films,
         kind,
         title,
         year,
@@ -623,6 +660,21 @@ pub async fn anidb_anime_info(
     })
 }
 
+fn episode_title(ep: roxmltree::Node<'_, '_>) -> Option<String> {
+    let title_for = |lang: &str| {
+        ep.children()
+            .find(|c| {
+                c.has_tag_name("title")
+                    && c.attribute(("http://www.w3.org/XML/1998/namespace", "lang")) == Some(lang)
+            })
+            .and_then(|c| c.text())
+            .map(str::to_string)
+    };
+    title_for("en")
+        .or_else(|| title_for("x-jat"))
+        .filter(|t| !t.trim().is_empty())
+}
+
 fn parse_episode_titles(xml: &str) -> Result<std::collections::HashMap<i64, String>> {
     let doc = roxmltree::Document::parse(xml)?;
     let mut out = std::collections::HashMap::new();
@@ -636,17 +688,7 @@ fn parse_episode_titles(xml: &str) -> Result<std::collections::HashMap<i64, Stri
         let Some(n) = epno.text().and_then(|t| t.trim().parse::<i64>().ok()) else {
             continue;
         };
-        let title_for = |lang: &str| {
-            ep.children()
-                .find(|c| {
-                    c.has_tag_name("title")
-                        && c.attribute(("http://www.w3.org/XML/1998/namespace", "lang"))
-                            == Some(lang)
-                })
-                .and_then(|c| c.text())
-                .map(str::to_string)
-        };
-        if let Some(t) = title_for("en").or_else(|| title_for("x-jat")) {
+        if let Some(t) = episode_title(ep) {
             out.insert(n, t);
         }
     }
@@ -656,6 +698,32 @@ fn parse_episode_titles(xml: &str) -> Result<std::collections::HashMap<i64, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn movie_compilation_matches_regular_entries_by_eid_and_own_airdate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = anime_dir(dir.path()).join("httpapi");
+        std::fs::create_dir_all(&cache).unwrap();
+        let xml = r#"<anime><type>Movie</type><episodecount>3</episodecount>
+          <titles><title type="main">Trilogy</title></titles><episodes>
+          <episode id="99"><epno type="2">1</epno><title xml:lang="en">Trailer</title><airdate>2016-09-01</airdate></episode>
+          <episode id="42"><epno type="1">02</epno><airdate>2018-02-10</airdate>
+          <title xml:lang="x-jat">Handou</title><title xml:lang="en">Transgression</title></episode>
+          </episodes></anime>"#;
+        let http = crate::gate::Http::new().unwrap();
+        for (kind, count) in [("Movie", 1), ("TV Series", 0)] {
+            std::fs::write(cache.join("9.xml"), xml.replace("Movie", kind)).unwrap();
+            let info = anidb_anime_info(&http, dir.path(), 9).await.unwrap();
+            assert_eq!(info.films.len(), count);
+            if kind == "Movie" {
+                let film = &info.films[&42];
+                assert_eq!(
+                    (film.number, film.title.as_str(), film.airdate.as_str()),
+                    (2, "Transgression", "2018-02-10")
+                );
+            }
+        }
+    }
+
     #[tokio::test]
     async fn cached_anidb_xml_retains_native_art_without_a_network_request() {
         let dir = tempfile::tempdir().unwrap();

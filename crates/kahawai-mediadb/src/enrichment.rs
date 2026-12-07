@@ -365,19 +365,30 @@ impl Store {
             if rejected || candidate.strength == 0 {
                 continue;
             }
-            let old: Option<(String, bool, i32, String)> = sqlx::query_as(
-                "SELECT a.record_id,a.manual,a.strength,p.provider FROM metadata_assignments a JOIN provider_records p ON p.id=a.record_id WHERE a.item_id=?",
+            let old: Option<(String, bool, i32, String, String, String)> = sqlx::query_as(
+                "SELECT a.record_id,a.manual,a.strength,p.provider,p.namespace,p.external_id FROM metadata_assignments a JOIN provider_records p ON p.id=a.record_id WHERE a.item_id=?",
             )
             .bind(&job.item_id)
             .fetch_optional(&mut *tx)
             .await?;
             if old.as_ref().map_or(
                 candidate.strength >= 20,
-                |(primary, pin, strength, provider)| {
+                |(primary, pin, strength, provider, namespace, external_id)| {
                     // A corrected NFO replaces its previous automatic identity,
                     // even when both answers have the same authoritative strength.
                     // Replaying the same answer must not invalidate every job again.
                     !pin && (candidate.strength > *strength
+                        || (provider == "anidb"
+                            && namespace == "anime"
+                            && candidate.record.provider == "anidb"
+                            && candidate.record.namespace == "film"
+                            && candidate.strength == 20
+                            && *strength == 20
+                            && candidate
+                                .record
+                                .external_id
+                                .split_once(':')
+                                .is_some_and(|(aid, _)| aid == external_id))
                         || (job.provider == "local"
                             && provider == "local"
                             && candidate.strength >= 30
@@ -392,7 +403,7 @@ impl Store {
                     candidate.strength,
                 )
                 .await?;
-            } else if let Some((primary, _, _, _)) = old {
+            } else if let Some((primary, ..)) = old {
                 let linked:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM provider_links l JOIN provider_records p ON p.provider=l.provider AND p.namespace=l.namespace AND p.external_id=l.external_id WHERE (l.record_id=? AND p.id=?) OR (l.record_id=? AND p.id=?))")
                     .bind(&primary).bind(&record_id).bind(&record_id).bind(&primary).fetch_one(&mut *tx).await?;
                 if linked && primary != record_id {

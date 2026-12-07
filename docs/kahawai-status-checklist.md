@@ -717,6 +717,9 @@ audio/video byte separation for manual playback testing; see
       (`break_slot_collisions`, tests/hash_binding.rs). Proven live:
       Megazone 23 pt.03-a/b shared S00E023 (eids 39483/39484) and came
       apart into absolute 23 and 24
+      For files scanned as movies, an exact file hash can identify a regular
+      film within an AniDB multi-film entry. Individual films use their own
+      titles and release dates. Migration 0015 requeues automatic matches.
 - [x] HUB-30a Hashes are canonical identity: late ED2K re-verifies name
       matches, overrides on disagreement (manual included); manual matches
       otherwise adopt anime ids only via reverse mapping (proven live)

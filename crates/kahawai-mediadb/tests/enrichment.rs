@@ -903,3 +903,54 @@ async fn corrected_nfo_replaces_only_an_automatic_local_identity() {
         );
     }
 }
+
+#[tokio::test]
+async fn exact_anidb_film_refines_its_parent_without_overriding_a_pin() {
+    for pinned in [false, true] {
+        let (_dir, store, col, item) = fixture().await;
+        store
+            .set_provider_order(MediaType::Movies, &["anidb".into()])
+            .await
+            .unwrap();
+        store
+            .create_library("Movies", MediaType::Movies, &[col])
+            .await
+            .unwrap();
+        let mut trilogy = answer("anidb", 20, "Movie Trilogy");
+        trilogy.candidates[0].record.namespace = "anime".into();
+        trilogy.candidates[0].record.external_id = "12567".into();
+        let job = store
+            .claim_enrichment("anidb", 100, 30)
+            .await
+            .unwrap()
+            .unwrap();
+        store.finish_enrichment(&job, &trilogy).await.unwrap();
+        let before = store.enrichment_input(&item).await.unwrap();
+        if pinned {
+            store
+                .correct_metadata(
+                    &item,
+                    before.revision,
+                    "confirm",
+                    Some(&before.selected.as_ref().unwrap().0),
+                )
+                .await
+                .unwrap();
+        }
+        let mut film = answer("anidb", 20, "Movie Trilogy – 2. Transgression");
+        film.candidates[0].record.namespace = "film".into();
+        film.candidates[0].record.external_id = "12567:189559".into();
+        let job = store
+            .claim_enrichment("anidb", 100, 30)
+            .await
+            .unwrap()
+            .unwrap();
+        store.finish_enrichment(&job, &film).await.unwrap();
+        let after = store.enrichment_input(&item).await.unwrap();
+        assert_eq!(before.library_item_id == after.library_item_id, pinned);
+        assert_eq!(
+            after.selected.unwrap().1.namespace,
+            if pinned { "anime" } else { "film" }
+        );
+    }
+}
