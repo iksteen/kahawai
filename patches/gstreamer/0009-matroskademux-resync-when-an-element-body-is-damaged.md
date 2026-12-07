@@ -48,6 +48,8 @@ existing machinery find the next Cluster.
 
 Three properties are deliberate:
 
+- Push-mode recovery resumes at a Cluster ID. A Timestamp or PrevSize byte
+  can occur inside compressed data, so it cannot establish a cluster boundary.
 - **The bound is the existing one.** `INVALID_DATA_THRESHOLD` already
   governs how far the header path will scan; reusing it means a file
   that is damage all the way down still fails, after the same amount of

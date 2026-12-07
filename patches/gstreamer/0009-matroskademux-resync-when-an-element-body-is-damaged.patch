@@ -32,14 +32,32 @@ artefacts at each gap; matroskademux died at the first. With this it
 demuxes to the end, resyncing 21 times over the head of the file, and
 in less time than a healthy file of the same size takes.
 ---
- .../gst/matroska/matroska-demux.c             | 34 +++++++++++++++++++
- 1 file changed, 34 insertions(+)
+ .../gst/matroska/matroska-demux.c             | 45 ++++++++++++++++++++++++
+ 1 file changed, 45 insertions(+)
 
 diff --git a/subprojects/gst-plugins-good/gst/matroska/matroska-demux.c b/subprojects/gst-plugins-good/gst/matroska/matroska-demux.c
-index 71d3adcd1e4..526890147ca 100644
+index 1bc85d6..bb98304 100644
 --- a/subprojects/gst-plugins-good/gst/matroska/matroska-demux.c
 +++ b/subprojects/gst-plugins-good/gst/matroska/matroska-demux.c
-@@ -6285,6 +6285,40 @@ read_error:
+@@ -5955,6 +5955,17 @@ gst_matroska_demux_parse_id (GstMatroskaDemux * demux, guint32 id,
+       }
+       break;
+     case GST_MATROSKA_READ_STATE_SCANNING:
++      /* When recovering from damaged bytes, only a Cluster ID marks a
++       * boundary. Single-byte child IDs can occur anywhere in the payload. */
++      if (demux->streaming && demux->common.start_resync_offset != -1) {
++        if (demux->common.offset - demux->common.start_resync_offset >
++            INVALID_DATA_THRESHOLD)
++          goto parse_failed;
++        if (id != GST_MATROSKA_ID_CLUSTER) {
++          read = 1;
++          goto skip;
++        }
++      }
+       if (id != GST_MATROSKA_ID_CLUSTER &&
+           id != GST_MATROSKA_ID_PREVSIZE &&
+           id != GST_MATROSKA_ID_CLUSTERTIMECODE) {
+@@ -6297,6 +6308,40 @@ read_error:
    }
  parse_failed:
    {
