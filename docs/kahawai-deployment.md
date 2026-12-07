@@ -24,6 +24,9 @@ Neither first-admin path exists after setup succeeds.
 
 ## Packaging after a release
 
+When a Kahawai release updates GStreamer, update the packaging scripts and
+recipes to use the same GStreamer version.
+
 The AUR repositories are separate checkouts under `arch/`; publishing a GitHub
 release does not update them. After the source archive and checksums are public:
 
