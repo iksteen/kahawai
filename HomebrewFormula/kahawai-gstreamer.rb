@@ -320,6 +320,11 @@ class KahawaiGstreamer < Formula
   end
 
   test do
+    # GI needs the typelibs, libraries and Python overrides from this keg.
+    ENV.prepend_path "GI_TYPELIB_PATH", lib/"girepository-1.0"
+    ENV.prepend_path "PYTHONPATH", prefix/Language::Python.site_packages(python3)
+    ENV.prepend_path OS.mac? ? "DYLD_FALLBACK_LIBRARY_PATH" : "LD_LIBRARY_PATH", lib
+    ENV["GST_PLUGIN_SYSTEM_PATH_1_0"] = (lib/"gstreamer-1.0").to_s
     # TODO: Improve test according to suggestions at
     #   https://github.com/orgs/Homebrew/discussions/3740
     system bin/"gst-validate-launcher", "--usage"
