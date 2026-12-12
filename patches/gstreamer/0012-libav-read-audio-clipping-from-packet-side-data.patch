@@ -1,0 +1,16 @@
+Subject: [PATCH] libav: read audio clipping from packet side data
+
+Read AV_PKT_DATA_SKIP_SAMPLES from the side-data buffer returned by
+av_packet_get_side_data(). AAC packet payload bytes can otherwise become
+a priming count of over a billion samples in the fMP4 edit list.
+
+diff --git a/subprojects/gst-libav/ext/libav/gstavaudenc.c b/subprojects/gst-libav/ext/libav/gstavaudenc.c
+--- a/subprojects/gst-libav/ext/libav/gstavaudenc.c
++++ b/subprojects/gst-libav/ext/libav/gstavaudenc.c
+@@ -629,5 +629,5 @@ gst_ffmpegaudenc_receive_packet (GstFFMpegAudEnc * ffmpegaudenc,
+     if ((side_data =
+             av_packet_get_side_data (pkt, AV_PKT_DATA_SKIP_SAMPLES,
+                 &side_data_length)) && side_data_length == 10) {
+-      GstByteReader reader = GST_BYTE_READER_INIT (pkt->data, pkt->size);
++      GstByteReader reader = GST_BYTE_READER_INIT (side_data, side_data_length);
+       guint32 start, end;
