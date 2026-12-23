@@ -188,6 +188,10 @@ pub enum ErrorCode {
     /// This item cannot be played, and asking again will not change that:
     /// no sources, or nothing about it that this client can be served.
     Unplayable,
+    /// The account's own bandwidth cap is below everything this item can be
+    /// sent as. Not `Unplayable`: nothing is wrong with the item, and raising
+    /// the cap is the way out.
+    BandwidthCap,
     /// A satellite that should answer did not — not connected, or connected
     /// and silent past a deadline. Distinct from `SourceOffline`, which is
     /// specifically the mediahost holding a file a viewer wants to play and
@@ -226,6 +230,7 @@ impl ErrorCode {
             Conflict
             | SetupComplete
             | Unplayable
+            | BandwidthCap
             | LastAdmin
             | SelfTarget
             | StaleWrite

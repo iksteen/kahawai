@@ -127,6 +127,9 @@ enum Cmd {
     /// crash isolation). Reads source bytes from the parent's socket.
     #[command(hide = true)]
     RemuxWorker(WorkerArgs),
+    /// Internal: one whole-file audio render, spawned by the hub.
+    #[command(hide = true)]
+    AudioWorker(kahawai_runtime::AudioWorkerArgs),
     /// HUB-36: measure encoders into a cache file, then exit.
     #[command(hide = true)]
     Benchmark {
@@ -286,6 +289,7 @@ async fn main() -> Result<()> {
             json,
         ),
         Cmd::RemuxWorker(w) => kahawai_runtime::run_remux_worker(&cfg, w),
+        Cmd::AudioWorker(w) => kahawai_runtime::run_audio_worker(&cfg, w),
         Cmd::Benchmark {
             cache,
             only,

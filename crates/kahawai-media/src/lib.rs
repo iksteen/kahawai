@@ -2,6 +2,7 @@
 //! stream model. Blocking — call from `spawn_blocking` in async contexts.
 
 pub mod assraster;
+pub mod audio_file;
 pub mod bench;
 pub mod burnin;
 pub mod doctor;

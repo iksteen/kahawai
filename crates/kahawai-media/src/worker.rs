@@ -44,6 +44,13 @@ impl RemuxSource for SocketSource {
     }
 }
 
+/// The child's end of its source: connect to the supervisor's socket.
+pub fn connect(socket: &Path, size: u64) -> Result<Box<dyn RemuxSource>> {
+    let stream = UnixStream::connect(socket)
+        .with_context(|| format!("connecting to {}", socket.display()))?;
+    Ok(Box::new(SocketSource { stream, size }))
+}
+
 pub fn parse_mode(s: &str) -> StreamMode {
     match s {
         "copy" => StreamMode::Copy,
@@ -99,12 +106,7 @@ pub fn run_parts(
     anyhow::ensure!(!parts.is_empty(), "no parts given");
     let mut sources: Vec<Box<dyn RemuxSource>> = Vec::with_capacity(parts.len());
     for (socket, size) in parts {
-        let stream = UnixStream::connect(socket)
-            .with_context(|| format!("connecting to {}", socket.display()))?;
-        sources.push(Box::new(SocketSource {
-            stream,
-            size: *size,
-        }));
+        sources.push(connect(socket, *size)?);
     }
     // Pacing window (§4.6): transcode ahead of the viewer, but not the
     // whole film. The supervisor keeps `viewer.pos` fresh (absolute ms,

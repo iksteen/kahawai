@@ -108,6 +108,7 @@ pub struct NetOptions {
 #[openapi(
     version = "3.2.0",
     paths(
+        catalogue::audio::track_audio,
         catalogue::feeds::catalogue_continue, catalogue::feeds::catalogue_up_next,
         catalogue::collections, catalogue::libraries, catalogue::create_library, catalogue::refresh_library,
         catalogue::set_collections, catalogue::delete_library, catalogue::item, catalogue::playback::catalogue_playback, catalogue::playback::catalogue_next, catalogue::playback::session_fonts, catalogue::playback::session_font, catalogue::playback::session_subtitle, catalogue::catalogue_children, catalogue::catalogue_seasons, catalogue::catalogue_season_items, catalogue::catalogue_set_watched, catalogue::catalogue_search, catalogue::catalogue_artwork, catalogue::catalogue_cast_artwork, catalogue::catalogue_artist_artwork,
@@ -3559,7 +3560,8 @@ fn content_type(container: Option<&str>) -> &'static str {
         Some("webm") => "video/webm",
         Some("mp4") => "video/mp4",
         Some("mpegts") => "video/mp2t",
-        Some("mp3") => "audio/mpeg",
+        // An MP3 that opens with ID3 tags is catalogued as its tag container.
+        Some("mp3" | "application/x-id3") => "audio/mpeg",
         Some("flac") => "audio/flac",
         Some("ogg") => "audio/ogg",
         Some("wav") => "audio/wav",
@@ -3644,43 +3646,59 @@ async fn stream_session(
             "not a direct-play session",
         ));
     };
+    // Long-running transfers count as activity chunk by chunk (HUB-18).
+    let keepalive = session.clone();
+    Ok(ranged(
+        &headers,
+        session.size,
+        content_type(session.container.as_deref()),
+        |offset, len| {
+            tokio_stream::StreamExt::map(lease.read_range(offset, len), move |chunk| {
+                keepalive.touch();
+                chunk
+            })
+        },
+    ))
+}
+
+/// `size` bytes of `content_type`, or the part the Range header names. `read`
+/// opens the body, and only for a range that can be served.
+fn ranged<S>(
+    headers: &axum::http::HeaderMap,
+    size: u64,
+    content_type: &'static str,
+    read: impl FnOnce(u64, u64) -> S,
+) -> axum::response::Response
+where
+    S: tokio_stream::Stream<Item = std::io::Result<axum::body::Bytes>> + Send + 'static,
+{
     let range = headers
         .get(axum::http::header::RANGE)
         .and_then(|v| v.to_str().ok());
-
-    let (status, offset, len) = match parse_range(range, session.size) {
-        Ok(None) => (StatusCode::OK, 0, session.size),
+    let (status, offset, len) = match parse_range(range, size) {
+        Ok(None) => (StatusCode::OK, 0, size),
         Ok(Some((offset, len))) => (StatusCode::PARTIAL_CONTENT, offset, len),
         Err(()) => {
-            return Ok(axum::response::Response::builder()
+            return axum::response::Response::builder()
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
-                .header("content-range", format!("bytes */{}", session.size))
+                .header("content-range", format!("bytes */{size}"))
                 .body(axum::body::Body::empty())
-                .unwrap());
+                .unwrap();
         }
     };
-
-    // Long-running transfers count as activity chunk by chunk (HUB-18).
-    let keepalive = session.clone();
-    let body = axum::body::Body::from_stream(tokio_stream::StreamExt::map(
-        lease.read_range(offset, len),
-        move |chunk| {
-            keepalive.touch();
-            chunk
-        },
-    ));
     let mut resp = axum::response::Response::builder()
         .status(status)
         .header("accept-ranges", "bytes")
         .header("content-length", len)
-        .header("content-type", content_type(session.container.as_deref()));
+        .header("content-type", content_type);
     if status == StatusCode::PARTIAL_CONTENT {
         resp = resp.header(
             "content-range",
-            format!("bytes {}-{}/{}", offset, offset + len - 1, session.size),
+            format!("bytes {}-{}/{size}", offset, offset + len - 1),
         );
     }
-    Ok(resp.body(body).unwrap())
+    resp.body(axum::body::Body::from_stream(read(offset, len)))
+        .unwrap()
 }
 
 #[derive(Deserialize, ToSchema, utoipa::IntoParams)]
@@ -4766,6 +4784,10 @@ mod tests {
             ),
             (
                 "get",
+                "/api/v1/catalogue/libraries/{id}/items/{item_id}/audio",
+            ),
+            (
+                "get",
                 "/api/v1/catalogue/libraries/{id}/artists/{key}/artwork",
             ),
             ("get", "/health"),
@@ -4868,6 +4890,31 @@ mod tests {
 
         assert_eq!(actual, expected);
         assert_eq!(document["openapi"], "3.2.0");
+        // What a client must know to resume and label a track.
+        let audio =
+            &document["paths"]["/api/v1/catalogue/libraries/{id}/items/{item_id}/audio"]["get"];
+        let takes = |operation: &serde_json::Value, header: &str| {
+            let parameters = operation["parameters"].as_array().unwrap();
+            parameters
+                .iter()
+                .any(|p| p["in"] == "header" && p["name"] == header && p["required"] != true)
+        };
+        assert!(takes(audio, "range") && takes(audio, "if-range"));
+        for (status, header) in [
+            ("200", "x-kahawai-audio"),
+            ("200", "etag"),
+            ("206", "content-range"),
+            ("416", "content-range"),
+        ] {
+            let headers = &audio["responses"][status]["headers"];
+            assert!(
+                headers.get(header).is_some(),
+                "{status} {header}: {headers}"
+            );
+        }
+        for media in ["audio/mp4", "audio/flac", "audio/mpeg"] {
+            assert!(audio["responses"]["200"]["content"].get(media).is_some());
+        }
         assert!(document["paths"].get("/api/v1/items/{id}").is_none());
         let client_media = &document["components"]["schemas"]["ClientMediaInfo"];
         for (field, schema) in [

@@ -40,6 +40,9 @@ pub struct Harness {
     pub sessions: Arc<kahawai_hub::sessions::Sessions>,
     pub subtitles: Arc<kahawai_hub::subtitles::Subtitles>,
     pub db: kahawai_sqlite::Database,
+    pub auth: Arc<kahawai_hub::auth::Auth>,
+    /// The mediahost's link. Dropping it takes the host offline.
+    pub link: Option<tokio::sync::mpsc::Sender<pb::HostToHub>>,
     /// Held so the collection root and PKI outlive the test.
     _root: tempfile::TempDir,
     _pki: tempfile::TempDir,
@@ -60,8 +63,21 @@ pub async fn json_body(resp: axum::response::Response) -> serde_json::Value {
 /// one, so the declarations the hub negotiates against describe the
 /// bytes that are actually there.
 pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
+    let scratch = tempfile::tempdir().unwrap().keep();
+    let sessions = kahawai_hub::sessions::Sessions::new(scratch);
+    harness_with("movies", file_name, render, sessions).await
+}
+
+/// The same for any media type, and sessions configured by the test.
+pub async fn harness_with(
+    media_type: &str,
+    file_name: &str,
+    render: fn(&Path),
+    sessions: kahawai_hub::sessions::Sessions,
+) -> Harness {
     let root = tempfile::tempdir().unwrap();
     let media = root.path().join(file_name);
+    std::fs::create_dir_all(media.parent().unwrap()).unwrap();
     let media2 = media.clone();
     tokio::task::spawn_blocking(move || render(&media2))
         .await
@@ -75,8 +91,8 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
     .unwrap();
     let streams_json = serde_json::to_string(&info).unwrap();
     let collections = vec![CollectionConfig {
-        name: "movies".into(),
-        media_type: "movies".into(),
+        name: media_type.into(),
+        media_type: media_type.into(),
         roots: vec![root.path().to_path_buf()],
     }];
 
@@ -97,9 +113,7 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
         allowed.clone(),
         kahawai_mediadb::Store::in_memory().await.unwrap(),
     ));
-    let sessions = Arc::new(kahawai_hub::sessions::Sessions::new(
-        tempfile::tempdir().unwrap().keep(),
-    ));
+    let sessions = Arc::new(sessions);
     let subtitles = Arc::new(kahawai_hub::subtitles::Subtitles::new(
         tempfile::tempdir().unwrap().keep(),
     ));
@@ -164,8 +178,8 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
     tx.send(pb::HostToHub {
         msg: Some(pb::host_to_hub::Msg::CatalogOffer(pb::CatalogOffer {
             collections: vec![pb::CatalogCollection {
-                id: "movies".into(),
-                media_type: "movies".into(),
+                id: media_type.into(),
+                media_type: media_type.into(),
                 roots: vec![pb::CollectionRoot::new(
                     root_token.clone(),
                     root.path().display().to_string(),
@@ -184,7 +198,7 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
         panic!("expected catalogue cursor")
     };
     let upsert = pb::FileUpsert {
-        collection_id: "movies".into(),
+        collection_id: media_type.into(),
         files: vec![pb::FileRecord {
             source: Some(pb::SourcePath::new(root_token.clone(), file_name)),
             size,
@@ -200,7 +214,7 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
     key.extend_from_slice(file_name.as_bytes());
     tx.send(pb::HostToHub {
         msg: Some(pb::host_to_hub::Msg::CatalogDelta(pb::CatalogDelta {
-            collection_id: "movies".into(),
+            collection_id: media_type.into(),
             epoch: "fixture".into(),
             records: vec![pb::CatalogRecord {
                 version: 1,
@@ -231,8 +245,6 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
             }
         }
     });
-    // The sender must outlive the link or the stream closes under it.
-    std::mem::forget(tx);
 
     let auth = Arc::new(
         kahawai_hub::auth::Auth::new(db.clone(), pki.path())
@@ -251,7 +263,7 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
     let library_id = catalog::compose_library(&registry).await;
     let api = kahawai_hub::api::router(
         registry.clone(),
-        auth,
+        auth.clone(),
         sessions.clone(),
         enrollments,
         subtitles.clone(),
@@ -305,6 +317,8 @@ pub async fn harness(file_name: &str, render: fn(&Path)) -> Harness {
         sessions,
         subtitles,
         db,
+        auth,
+        link: Some(tx),
         _root: root,
         _pki: pki,
     }

@@ -76,6 +76,9 @@ enum Cmd {
     },
     #[command(hide = true)]
     RemuxWorker(WorkerArgs),
+    /// Internal: one whole-file audio render, spawned by the hub.
+    #[command(hide = true)]
+    AudioWorker(kahawai_runtime::AudioWorkerArgs),
     /// Internal benchmark command retained for AIO child compatibility.
     #[command(hide = true)]
     Benchmark {
@@ -141,6 +144,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Cmd::RemuxWorker(w)) => kahawai_runtime::run_remux_worker(&cfg, w),
+        Some(Cmd::AudioWorker(w)) => kahawai_runtime::run_audio_worker(&cfg, w),
         Some(Cmd::Benchmark {
             cache,
             only,

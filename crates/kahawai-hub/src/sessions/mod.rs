@@ -19,6 +19,7 @@ use kahawai_playback::seek::{PendingSeek, TimelinePart, part_index, reads_from};
 pub use crate::bytes::SourceOffline;
 
 mod admission;
+mod audio;
 mod diagnostics;
 mod dispatch;
 mod local;
@@ -30,6 +31,7 @@ mod start;
 mod tests;
 
 use admission::*;
+pub use audio::{AudioRender, Quality, bandwidth_cap, passes, rates};
 use diagnostics::*;
 pub(crate) use negotiation::*;
 use start::*;
@@ -351,6 +353,8 @@ pub struct Sessions {
     /// this binary's hidden subcommand, or the pipeline in-process for
     /// tests that have no binary.
     executor: Executor,
+    /// Whole-file music renders, shared between requests.
+    audio: audio::AudioRenders,
     active: Mutex<HashMap<String, Arc<Session>>>,
     /// True while `active` is empty. Background work that must not
     /// compete with a viewer (idle OCR) waits on this instead of polling
@@ -423,6 +427,7 @@ impl Sessions {
         Self {
             bytes: Arc::new(ByteSources::new()),
             executor: Executor::new(scratch_root.clone(), None),
+            audio: Default::default(),
             scratch_root,
             max_per_user,
             idle_timeout,
@@ -472,6 +477,7 @@ impl Sessions {
                     tracing::info!(session = %id, "ending idle session");
                     sessions.end(&id).await;
                 }
+                sessions.reap_idle_audio().await;
                 // HUB-36: what the local worker measured about itself.
                 let registry = sessions.registry_for_teardown.lock().unwrap().clone();
                 if let Some(registry) = registry {

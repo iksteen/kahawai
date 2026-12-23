@@ -1,6 +1,7 @@
 //! HTTP boundary for mediadb. Identity, composition and queries belong to Store;
 //! authentication and external library grants belong to the hub.
 use super::*;
+pub(super) mod audio;
 pub(super) mod feeds;
 #[cfg(test)]
 mod images_tests;
@@ -164,6 +165,10 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
             .route(
                 "/api/v1/catalogue/libraries/{id}/artists/{key}/artwork",
                 get(catalogue_artist_artwork),
+            )
+            .route(
+                "/api/v1/catalogue/libraries/{id}/items/{item_id}/audio",
+                get(audio::track_audio),
             )
             .route_layer(axum::middleware::from_fn_with_state(
                 state.clone(),

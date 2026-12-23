@@ -254,3 +254,41 @@ fn the_supervisor_guard_compares_pids_not_init() {
         "a worker whose supervisor is gone must not start: {stranger}"
     );
 }
+
+/// The whole-file audio render across the same boundary (HUB-19): the
+/// subcommand's argument order is spelled in two crates, and only a real
+/// spawn proves they agree.
+#[test]
+fn the_audio_worker_renders_a_whole_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let flac = dir.path().join("in.flac");
+    kahawai_media::testutil::render_flac(&flac, 200);
+
+    let sock = dir.path().join("worker.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let size = std::fs::metadata(&flac).unwrap().len();
+    let server = std::thread::spawn({
+        let flac = flac.clone();
+        move || serve_file(listener, &flac)
+    });
+    let status = worker_command(dir.path())
+        .arg("audio-worker")
+        .arg(&sock)
+        .arg(&out)
+        .args([size.to_string(), "128".into()])
+        .args(["--supervisor-pid", &std::process::id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "worker exited with {status}");
+    server.join().unwrap();
+
+    let audio = std::fs::read(out.join("audio.mp4")).unwrap();
+    let layout = std::fs::read_to_string(out.join("layout.json")).unwrap();
+    // 200 buffers of 1024 samples at 44.1 kHz, counted at 48.
+    assert_eq!(
+        layout,
+        format!("{{\"len\":{},\"samples\":222912}}", audio.len())
+    );
+}

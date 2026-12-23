@@ -635,8 +635,18 @@ audio/video byte separation for manual playback testing; see
       and both players recover from it automatically
 - [x] HUB-19 Music: playback + queue live, gapless delivery (two elements,
       the idle one warmed 30 s ahead) and ReplayGain pass-through. Every
-      track plays direct — the browser gets a byte-range URL and no
-      pipeline is built
+      track the web player opens is direct — the browser gets a byte-range
+      URL and no pipeline is built
+- [x] HUB-19 Whole-file music delivery: `…/items/{track}/audio?quality=`
+      serves the original or CBR Opus in MP4 with ranges, no play session.
+      The index is written before the encode, so a seek past what is encoded
+      waits for it instead of restarting anything; a source that does not
+      state its sample count is decoded once first to learn it. A file within a
+      tenth of the bitrate asked for is sent as it is. An account's bandwidth cap
+      holds the whole file, encoded ones too, so the best quality averaging under
+      it is sent and a track with none is refused. Renders are shared per file version
+      and bitrate, run in the `audio-worker` child, and are deleted 15 minutes
+      after their last reader; downloads queue behind listeners. Checked by `scripts/kahawai-music.sh`
 
 ## Hub — web interface
 

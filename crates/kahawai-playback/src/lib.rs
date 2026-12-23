@@ -18,6 +18,7 @@
 //! follows from the transcoder daemon depending on this crate is in
 //! `Cargo.toml`.
 
+pub mod audio;
 pub mod bundle;
 pub mod executor;
 pub mod job;

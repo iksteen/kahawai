@@ -61,6 +61,8 @@ pub fn load_config(path: Option<&std::path::Path>) -> Result<(config::Config, Op
     Ok((cfg, used))
 }
 
+/// The same arrangement for one whole-file audio render.
+pub use kahawai_playback::audio::AudioWorkerArgs;
 /// The per-session pipeline worker's command line (§1.1 crash isolation),
 /// spawned by the hub and the transcoder as `<current_exe> remux-worker ...`
 /// — so every binary that supervises sessions carries this arm. The struct
@@ -108,7 +110,8 @@ pub fn run_benchmark(
     Ok(())
 }
 
-pub fn run_remux_worker(cfg: &config::Config, w: WorkerArgs) -> Result<()> {
+/// What every pipeline child does before it touches GStreamer.
+fn enter_worker(cfg: &config::Config, supervisor_pid: Option<u32>) -> Result<()> {
     // Die WITH the supervisor: kill_on_drop only fires inside a
     // living parent, so a hub/transcoder restart used to orphan
     // pipeline workers indefinitely (one survived three days).
@@ -126,12 +129,15 @@ pub fn run_remux_worker(cfg: &config::Config, w: WorkerArgs) -> Result<()> {
     #[cfg(target_os = "linux")]
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-        if let Some(expected) = w.supervisor_pid
+        if let Some(expected) = supervisor_pid
             && libc::getppid() != expected as libc::pid_t
         {
             anyhow::bail!("supervisor already gone; not starting");
         }
     }
+    // Nothing else has PDEATHSIG, so there is no race to close.
+    #[cfg(not(target_os = "linux"))]
+    let _ = supervisor_pid;
     // TC-6 CPU shares. Applied by the worker to ITSELF rather than by
     // the spawner, so the hub and the transcoder share one
     // implementation and neither needs `pre_exec` — and read out of the
@@ -163,6 +169,18 @@ pub fn run_remux_worker(cfg: &config::Config, w: WorkerArgs) -> Result<()> {
     if cfg.transcoder.worker_threads > 0 {
         kahawai_media::remux::set_encoder_threads(cfg.transcoder.worker_threads);
     }
+    Ok(())
+}
+
+/// The whole-file audio render's child (HUB-19); see `kahawai_playback::audio`.
+pub fn run_audio_worker(cfg: &config::Config, w: AudioWorkerArgs) -> Result<()> {
+    enter_worker(cfg, w.supervisor_pid)?;
+    let source = kahawai_media::worker::connect(&w.socket, w.size)?;
+    kahawai_media::audio_file::render(source, &w.out_dir, w.kbps)
+}
+
+pub fn run_remux_worker(cfg: &config::Config, w: WorkerArgs) -> Result<()> {
+    enter_worker(cfg, w.supervisor_pid)?;
     // The job arrives spelled as argv; `Job::from_args` is the one parser
     // of that spelling, paired with the supervisors' `Job::to_argv`.
     let kahawai_playback::job::WorkerInvocation {

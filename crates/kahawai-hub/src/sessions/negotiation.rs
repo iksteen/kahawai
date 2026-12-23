@@ -261,15 +261,7 @@ impl<'a> Negotiation<'a> {
         // ONE path: every session negotiates. The user's standing
         // bandwidth cap tightens whatever the client asked for (HUB-15).
         let mut profile = profile.unwrap_or_default();
-        let pref_cap: Option<u32> = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM user_prefs
-              WHERE user_id = ? AND scope = '' AND key = 'bandwidth_kbps'",
-        )
-        .bind(user_id)
-        .fetch_optional(registry.db())
-        .await?
-        .and_then(|v| v.parse().ok())
-        .filter(|v| *v > 0);
+        let pref_cap = bandwidth_cap(registry.db(), user_id).await?;
         profile.max_bandwidth_kbps = match (profile.max_bandwidth_kbps, pref_cap) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),

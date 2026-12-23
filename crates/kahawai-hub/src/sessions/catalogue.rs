@@ -66,7 +66,7 @@ pub struct CatalogueSession {
     pub segments: Vec<crate::segments::Segment>,
     pub subtitles: Vec<crate::tracks::Track>,
 }
-pub(super) fn fingerprint(parts: &[PartSource]) -> String {
+pub(crate) fn fingerprint(parts: &[PartSource]) -> String {
     if parts
         .iter()
         .any(|p| matches!(p.file_id, FileId::Catalogue(_)) && p.head_xxh3 == 0 && p.tail_xxh3 == 0)

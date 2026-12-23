@@ -242,6 +242,42 @@ pub fn render(launch: &str) {
     p.set_state(gst::State::Null).unwrap();
 }
 
+/// A 44.1 kHz stereo FLAC of `buffers` × 1024 samples of noise, tagged as the
+/// first track of Band's Record.
+pub fn render_flac(path: &Path, buffers: u32) {
+    render_track(path, buffers, "flacenc");
+}
+
+/// The same track through another encoder and, if it needs one, a tag writer.
+pub fn render_track(path: &Path, buffers: u32, encode: &str) {
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
+    crate::init().unwrap();
+    let pipe = gst::parse::launch(&format!(
+        "audiotestsrc wave=pink-noise num-buffers={buffers} \
+         ! audio/x-raw,rate=44100,channels=2 ! taginject name=tags \
+         ! {encode} ! filesink name=out"
+    ))
+    .unwrap()
+    .downcast::<gst::Pipeline>()
+    .unwrap();
+    // Properties, so neither the tag list nor a path with a space in it has to
+    // survive gst-launch quoting.
+    pipe.by_name("out").unwrap().set_property("location", path);
+    pipe.by_name("tags").unwrap().set_property(
+        "tags",
+        "title=One,artist=Band,album-artist=Band,album=Record,track-number=(uint)1",
+    );
+    pipe.set_state(gst::State::Playing).unwrap();
+    let end = pipe.bus().unwrap().timed_pop_filtered(
+        gst::ClockTime::from_seconds(30),
+        &[gst::MessageType::Eos, gst::MessageType::Error],
+    );
+    pipe.set_state(gst::State::Null).unwrap();
+    let end = end.expect("the fixture never finished");
+    assert!(matches!(end.view(), gst::MessageView::Eos(_)), "{end:?}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
