@@ -265,16 +265,23 @@ Feature gating: cargo feature `ocr` on `kahawai-hub` (forwarded by the `kahawai`
 The complete contract is [web/openapi.json](../web/openapi.json). Every
 catalogue listing — a library's items, album artists and songs, browsed or
 filtered, and the search across libraries — is `/api/v1/catalogue/search`,
-which answers any set of libraries and kinds in one request; item detail,
-children, artwork and watched state live under
+which answers any set of libraries and kinds in one request; with
+`include=tracks` it is also the index a player syncs, one music library's albums
+with their tracks in identity order, paged by cursor and revalidated by ETag.
+Item detail, children, artwork, a track's audio and watched state live under
 `/api/v1/catalogue/libraries/{id}/items/{item_id}`. POST on an item detail
 URL previews negotiation without creating a session. Continue watching and
-Up next use `/api/v1/catalogue/continue-watching` and `/api/v1/catalogue/up-next`.
+Up next use `/api/v1/catalogue/continue-watching` and `/api/v1/catalogue/up-next`;
+the albums chosen by an account's listening are `/api/v1/catalogue/feeds?kind=`
+`continue-listening`, `recently-played` or `rediscover`, one per request so a slow
+one holds up nothing else.
 
 Admin composition uses `/admin/v1/catalogue/collections` and
 `/admin/v1/catalogue/libraries`. Matching uses `/admin/v1/enrichment/items`.
 Playback starts at `/api/v1/playback/sessions` with a library ID, item/child ID
-and optional media-entry selection. Fonts and subtitle streams belong to the
+and optional media-entry selection. A player that opens no session reports what
+was heard to `/api/v1/playback/listening-events`, in batches that may be late,
+repeated or out of order. Fonts and subtitle streams belong to the
 captured session; downloaded subtitle operations name the catalogue rendition.
 Retired item, library, artist and review endpoints are absent and return 404.
 

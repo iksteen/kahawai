@@ -124,7 +124,7 @@ struct Copy {
     children: Option<crate::metadata::ChildCatalogue>,
     artwork: Vec<crate::season_artwork::SeasonEvidence>,
 }
-struct Snapshot {
+pub(crate) struct Snapshot {
     parent: LibraryItem,
     copies: Vec<Copy>,
     ranges: BTreeMap<Group, Vec<(u32, u32)>>,
@@ -155,7 +155,39 @@ impl Snapshot {
             .collect();
         crate::season_artwork::resolve(&copies, season)
     }
-    async fn read(c: &mut sqlx::SqliteConnection, library: &str, parent: &str) -> Result<Self> {
+    pub(crate) fn parent(&self) -> &LibraryItem {
+        &self.parent
+    }
+    pub(crate) fn into_parent(self) -> LibraryItem {
+        self.parent
+    }
+    pub(crate) fn track_positions(&self) -> Vec<ChildPosition> {
+        let mut out = Vec::new();
+        for (group, intervals) in &self.ranges {
+            match group {
+                Group::Episode(_) => {}
+                Group::Track(disc) => {
+                    for track in intervals.iter().flat_map(|&(a, b)| a..=b) {
+                        out.push(ChildPosition::Track { disc: *disc, track });
+                    }
+                }
+                Group::Unnumbered(disc) => {
+                    for entry_id in &self.unnumbered[disc] {
+                        out.push(ChildPosition::UnnumberedTrack {
+                            disc: *disc,
+                            entry_id: entry_id.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub(crate) async fn read(
+        c: &mut sqlx::SqliteConnection,
+        library: &str,
+        parent: &str,
+    ) -> Result<Self> {
         Self::read_with_catalogues(c, library, parent, true).await
     }
     async fn read_groups(
@@ -298,7 +330,10 @@ impl Snapshot {
             _ => false,
         }
     }
-    fn resolve(&self, position: ChildPosition) -> Result<(LibraryChild, Vec<MediaEntry>)> {
+    pub(crate) fn resolve(
+        &self,
+        position: ChildPosition,
+    ) -> Result<(LibraryChild, Vec<MediaEntry>)> {
         let mut renditions = Vec::new();
         let mut representative = None;
         for copy in &self.copies {
@@ -409,6 +444,27 @@ impl Snapshot {
         ))
     }
 }
+/// A `files` row joined to its root's token, as a member of `item`.
+pub(crate) fn file_info(r: &sqlx::sqlite::SqliteRow, item: &str) -> Result<FileInfo> {
+    use sqlx::Row;
+    Ok(FileInfo {
+        id: r.get("id"),
+        root_id: r.get("root_id"),
+        root_token: r.get("token"),
+        path: r.get("path"),
+        size: r.get::<Option<i64>, _>("size").map(|v| v as u64),
+        mtime: r.get("mtime"),
+        head_hash: crate::catalogue::hash(r.get("head_hash"))?,
+        tail_hash: crate::catalogue::hash(r.get("tail_hash"))?,
+        oshash: crate::catalogue::hash(r.get("oshash"))?,
+        media: r
+            .get::<Option<&str>, _>("media_json")
+            .map(serde_json::from_str)
+            .transpose()?,
+        item_id: Some(item.into()),
+        mapping_error: r.get("mapping_error"),
+    })
+}
 /// A rendition and its exact physical addresses, read with membership and child
 /// coverage in one transaction. The hub owns connection/codec decisions.
 #[derive(Debug, Clone)]
@@ -475,26 +531,8 @@ impl Store {
             let rows = sqlx::query("SELECT f.*,r.token FROM media_parts p JOIN files f ON f.id=p.file_id JOIN collection_roots r ON r.id=f.root_id WHERE p.entry_id=? ORDER BY p.ordinal")
                 .bind(&entry.id).fetch_all(&mut *tx).await?;
             let mut files = rows
-                .into_iter()
-                .map(|r| {
-                    Ok(FileInfo {
-                        id: r.get("id"),
-                        root_id: r.get("root_id"),
-                        root_token: r.get("token"),
-                        path: r.get("path"),
-                        size: r.get::<Option<i64>, _>("size").map(|v| v as u64),
-                        mtime: r.get("mtime"),
-                        head_hash: crate::catalogue::hash(r.get("head_hash"))?,
-                        tail_hash: crate::catalogue::hash(r.get("tail_hash"))?,
-                        oshash: crate::catalogue::hash(r.get("oshash"))?,
-                        media: r
-                            .get::<Option<&str>, _>("media_json")
-                            .map(serde_json::from_str)
-                            .transpose()?,
-                        item_id: Some(entry.item_id.clone()),
-                        mapping_error: r.get("mapping_error"),
-                    })
-                })
+                .iter()
+                .map(|r| file_info(r, &entry.item_id))
                 .collect::<Result<Vec<_>>>()?;
             let mut segment_facts = BTreeMap::new();
             for file in &mut files {

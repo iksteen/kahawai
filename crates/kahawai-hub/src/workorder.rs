@@ -53,7 +53,7 @@ pub(crate) async fn in_flight(db: &sqlx::SqlitePool) -> HashSet<String> {
     let rows = sqlx::query_as::<_, (String, String, bool)>(
         "SELECT item_id, parent_id, played FROM catalogue_watch_state
          WHERE played = 1 OR position_ms > 0
-         ORDER BY played ASC, updated_at DESC LIMIT ?",
+         ORDER BY played ASC, updated_ms DESC LIMIT ?",
     )
     .bind(IN_FLIGHT_ROWS)
     .fetch_all(db)
@@ -92,7 +92,7 @@ mod tests {
             Box::pin(async move {
                 sqlx::query(
                     "INSERT INTO catalogue_watch_state
-                     (user_id,item_id,parent_id,position_ms,played,updated_at)
+                     (user_id,item_id,parent_id,position_ms,played,updated_ms)
                      VALUES ('u',?,?,?,?,?)",
                 )
                 .bind(item)

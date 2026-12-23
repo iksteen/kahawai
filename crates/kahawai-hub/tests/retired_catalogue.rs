@@ -48,8 +48,12 @@ async fn upgrade_drops_catalogue_and_preserves_current_state_across_reopen() {
                 );
             }
         }
-        let state: (i64, i64, i64) = sqlx::query_as("SELECT position_ms,played,updated_at FROM catalogue_watch_state WHERE user_id='u' AND item_id='new-item'").fetch_one(&db).await.unwrap();
-        assert_eq!(state, (1234, 0, 42));
+        let state: (i64, i64, i64) = sqlx::query_as("SELECT position_ms,played,updated_ms FROM catalogue_watch_state WHERE user_id='u' AND item_id='new-item'").fetch_one(&db).await.unwrap();
+        assert_eq!(
+            state,
+            (1234, 0, 42_000),
+            "decided at the same time as before"
+        );
         assert_eq!(
             sqlx::query_scalar::<_, String>(
                 "SELECT library_id FROM user_libraries WHERE user_id='u'"

@@ -647,6 +647,17 @@ audio/video byte separation for manual playback testing; see
       it is sent and a track with none is refused. Renders are shared per file version
       and bitrate, run in the `audio-worker` child, and are deleted 15 minutes
       after their last reader; downloads queue behind listeners. Checked by `scripts/kahawai-music.sh`
+- [x] HUB-19a Music history: `catalogue/search?include=tracks` is the index,
+      `catalogue/feeds?kind=` the three selections and
+      `playback/listening-events` the reports (play, progress, dismiss).
+      Continue keeps each client's marker per album, written only by album
+      listening, and shows the winner;
+      Rediscover is a seeded weighted draw, stable for a day. A late or
+      repeated report changes nothing decided since: a client numbers its own
+      events, and time decides between the last of each. The rules are in
+      `hub/src/music.rs` and each has a test in `tests/music_history.rs`. The
+      web player's plays count (90%, once per session); it writes no Continue
+      marker and shows none of these rows yet
 
 ## Hub — web interface
 

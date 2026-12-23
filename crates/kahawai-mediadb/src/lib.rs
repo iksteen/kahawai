@@ -65,6 +65,8 @@ mod metadata;
 mod season_artwork;
 pub use enrichment::*;
 pub use season_artwork::ResolvedSeasonArtwork;
+mod music;
+pub use music::*;
 mod occurrence;
 mod subtitles;
 mod subtitles_work;

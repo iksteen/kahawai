@@ -89,6 +89,24 @@ pub(crate) fn fingerprint(parts: &[PartSource]) -> String {
             .collect::<Vec<_>>(),
     )
 }
+/// [`fingerprint`] of a file on its own: what a player compares its copy of a
+/// track against.
+pub(crate) fn file_version(file: &kahawai_mediadb::FileInfo) -> String {
+    fingerprint(&[PartSource {
+        file_id: FileId::Catalogue(file.id.clone()),
+        head_xxh3: file.head_hash.unwrap_or(0) as i64,
+        tail_xxh3: file.tail_hash.unwrap_or(0) as i64,
+        size: file.size.unwrap_or(0),
+        mtime_unix: file.mtime.unwrap_or(0),
+        // Where the file is does not say which bytes it holds.
+        module_id: String::new(),
+        collection_id: String::new(),
+        root_token: String::new(),
+        path_rel: String::new(),
+        base_ms: 0,
+        duration_ms: 0,
+    }])
+}
 impl CataloguePlayback {
     pub(crate) fn candidates(
         &self,

@@ -15,6 +15,7 @@ pub mod grants;
 pub mod leases;
 pub mod link_service;
 pub mod metrics;
+pub mod music;
 #[cfg(feature = "ocr")]
 pub mod ocr;
 pub mod opensubtitles;

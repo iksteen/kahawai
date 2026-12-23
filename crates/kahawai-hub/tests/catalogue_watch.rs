@@ -32,7 +32,7 @@ async fn progress_preserves_zero_reports_and_track_completion_without_counts() {
             if track { None } else { Some(5000) }
         );
         watch::progress(&db, "user", &[report(9000)]).await.unwrap();
-        sqlx::query("UPDATE catalogue_watch_state SET updated_at=42 WHERE item_id=?")
+        sqlx::query("UPDATE catalogue_watch_state SET updated_ms=42 WHERE item_id=?")
             .bind(id)
             .execute(&db)
             .await
@@ -47,7 +47,7 @@ async fn progress_preserves_zero_reports_and_track_completion_without_counts() {
         assert_eq!(state.resume_position_ms, None);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
-                "SELECT updated_at FROM catalogue_watch_state WHERE item_id=?"
+                "SELECT updated_ms FROM catalogue_watch_state WHERE item_id=?"
             )
             .bind(id)
             .fetch_one(&db)

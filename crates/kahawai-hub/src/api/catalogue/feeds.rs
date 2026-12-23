@@ -98,6 +98,29 @@ async fn resolve(
     }
     Ok(None)
 }
+/// The libraries a feed draws on, by ID: the one asked for, or every one this
+/// viewer may see.
+pub(super) async fn feed_libraries(
+    s: &AppState,
+    claims: &crate::auth::Claims,
+    library: Option<&str>,
+) -> Result<Vec<m::Library>, ApiError> {
+    if let Some(library) = library {
+        visible(s, claims, library).await?;
+    }
+    let mut libraries = Vec::new();
+    for l in s.registry.catalogue().libraries().await.map_err(internal)? {
+        if library.is_none_or(|id| id == l.id)
+            && crate::grants::can_see_library(s.registry.db(), claims, &l.id)
+                .await
+                .map_err(internal)?
+        {
+            libraries.push(l);
+        }
+    }
+    libraries.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(libraries)
+}
 async fn feed(
     s: AppState,
     claims: crate::auth::Claims,
@@ -112,20 +135,11 @@ async fn feed(
         ));
     }
     let offset = q.offset.unwrap_or(0);
-    if let Some(library) = &q.library {
-        visible(&s, &claims, library).await?;
-    }
-    let mut libraries = Vec::new();
-    for l in s.registry.catalogue().libraries().await.map_err(internal)? {
-        if q.library.as_ref().is_none_or(|id| *id == l.id)
-            && crate::grants::can_see_library(s.registry.db(), &claims, &l.id)
-                .await
-                .map_err(internal)?
-        {
-            libraries.push(l.id);
-        }
-    }
-    libraries.sort();
+    let libraries: Vec<String> = feed_libraries(&s, &claims, q.library.as_deref())
+        .await?
+        .into_iter()
+        .map(|l| l.id)
+        .collect();
     let meaningful = meaningful_unfinished("w");
     let predicate = if next {
         format!("played=1 OR ({meaningful})")
@@ -133,7 +147,7 @@ async fn feed(
         meaningful.clone()
     };
     let sql = format!(
-        "SELECT w.*,({meaningful}) AS meaningful FROM catalogue_watch_state w WHERE user_id=? AND ({predicate}) ORDER BY updated_at DESC,item_id DESC"
+        "SELECT w.*,({meaningful}) AS meaningful FROM catalogue_watch_state w WHERE user_id=? AND ({predicate}) ORDER BY updated_ms DESC,item_id DESC"
     );
     let history: Vec<_> = sqlx::query(sqlx::AssertSqlSafe(sql))
         .bind(&claims.sub)
@@ -149,7 +163,7 @@ async fn feed(
                 parent: r.get("parent_id"),
                 played,
                 meaningful: r.get("meaningful"),
-                updated: r.get("updated_at"),
+                updated: r.get("updated_ms"),
             }
         })
         .collect();
@@ -221,7 +235,7 @@ async fn feed(
                 }
             }
             if let Some((library, c)) = candidate
-                && (last.updated >= since as i64 || oldest.is_some_and(|t| t >= since))
+                && (last.updated / 1000 >= since as i64 || oldest.is_some_and(|t| t >= since))
             {
                 rows.push((
                     last.updated,

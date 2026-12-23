@@ -2126,7 +2126,7 @@ async fn admin_deletes_users() {
     .execute(&db)
     .await
     .unwrap();
-    sqlx::query("INSERT INTO catalogue_watch_state (user_id, item_id, parent_id, position_ms) VALUES (?, 'i1', 'i1', 5)")
+    sqlx::query("INSERT INTO catalogue_watch_state (user_id, item_id, parent_id, position_ms, updated_ms) VALUES (?, 'i1', 'i1', 5, 1)")
         .bind(&victim)
         .execute(&db)
         .await

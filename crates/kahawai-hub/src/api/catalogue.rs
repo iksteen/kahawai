@@ -5,6 +5,7 @@ pub(super) mod audio;
 pub(super) mod feeds;
 #[cfg(test)]
 mod images_tests;
+pub(super) mod music;
 pub(super) mod playback;
 pub(super) mod subtitles;
 use crate::watch::{self, WatchState};
@@ -126,6 +127,7 @@ pub(super) fn routes(state: &AppState) -> Router<AppState> {
             get(feeds::catalogue_continue),
         )
         .route("/api/v1/catalogue/up-next", get(feeds::catalogue_up_next))
+        .route("/api/v1/catalogue/feeds", get(music::catalogue_feeds))
         .route("/api/v1/catalogue/libraries", get(libraries))
         .route(
             "/api/v1/catalogue/libraries/{id}/items/{item_id}/watched",
@@ -1164,19 +1166,35 @@ pub struct SearchQuery {
     kinds: Option<String>,
     /// With exactly one kind: items `title` (default), `-title`, `year`,
     /// `-year`, `added`, `-added`; artists `name` (default), `-name`; tracks
-    /// `title`.
+    /// `title`. With `include=tracks`: `id`, and nothing else.
     sort: Option<String>,
     /// With `kinds=items` only: an album artist's key, for that artist's albums.
     artist: Option<String>,
     offset: Option<u32>,
     /// Hits per library and kind, 1 to 200; 20 when absent.
     limit: Option<u32>,
+    /// `tracks` answers `albums`: whole albums with every track's length,
+    /// loudness and file version, for a client that keeps its own copy of a
+    /// library. Needs one music library, `kinds=items` and `sort=id`, and is
+    /// paged by `after`.
+    include: Option<String>,
+    /// With `include=tracks` only: the `next` of the page before.
+    after: Option<String>,
 }
 #[derive(Serialize, ToSchema)]
 pub struct SearchLibrary {
     id: String,
     name: String,
     media_type: String,
+}
+impl From<m::Library> for SearchLibrary {
+    fn from(l: m::Library) -> Self {
+        Self {
+            id: l.id,
+            name: l.name,
+            media_type: l.media_type.as_str().into(),
+        }
+    }
 }
 /// One library's answer. Each kind is exactly the page its own listing would
 /// be, total included; absent when not asked for, or not held by the library.
@@ -1189,6 +1207,9 @@ pub struct LibraryHits {
     /// Songs, one hit per album position, keyed by the album's child id;
     /// music libraries only.
     tracks: Option<CatalogueTracks>,
+    /// With `include=tracks`, which answers this instead of `items`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    albums: Option<music::AlbumIndex>,
 }
 #[derive(Serialize, ToSchema)]
 pub struct CatalogueSearch {
@@ -1199,6 +1220,14 @@ enum SearchKind {
     Items,
     Artists,
     Tracks,
+}
+fn search_limit(asked: Option<u32>) -> Result<u32, ApiError> {
+    let limit = asked.unwrap_or(20);
+    if (1..=200).contains(&limit) {
+        Ok(limit)
+    } else {
+        Err(ApiError::new(ErrorCode::BadRequest, "invalid search limit"))
+    }
 }
 async fn maybe<T>(
     page: Option<impl std::future::Future<Output = Result<T, ApiError>>>,
@@ -1222,17 +1251,24 @@ async fn maybe<T>(
 ///
 /// All or nothing: a library that cannot be answered fails the request,
 /// since a partial answer would read as fewer matches.
-#[utoipa::path(get,path="/api/v1/catalogue/search",tag="Catalogue",security(("bearer_auth"=[])),params(SearchQuery),responses((status=200,body=CatalogueSearch),(status=400,body=ApiErrorBody),(status=404,body=ApiErrorBody)))]
+///
+/// With `include=tracks` it is the index a player syncs: every album of one
+/// music library with its tracks, in identity order, which no retitling or
+/// rescan moves an album in. Each such page has an ETag, so a sync repeats its
+/// requests with `If-None-Match` and reads only what changed. A track whose
+/// file has not been probed yet is left out until it has.
+#[utoipa::path(get,path="/api/v1/catalogue/search",tag="Catalogue",security(("bearer_auth"=[])),params(SearchQuery,("if-none-match"=Option<String>,Header,description="With `include=tracks`: the ETag of the page held")),responses((status=200,body=CatalogueSearch,headers(("etag"=Option<String>,description="With `include=tracks` only"))),(status=304,description="The page held is still right",headers(("etag"=String))),(status=400,body=ApiErrorBody),(status=404,body=ApiErrorBody)))]
 pub(super) async fn catalogue_search(
     State(s): State<AppState>,
     ApiQuery(q): ApiQuery<SearchQuery>,
     axum::Extension(claims): axum::Extension<crate::auth::Claims>,
-) -> Result<Json<CatalogueSearch>, ApiError> {
-    let bad = |message: &'static str| ApiError::new(ErrorCode::BadRequest, message);
-    let limit = q.limit.unwrap_or(20);
-    if !(1..=200).contains(&limit) {
-        return Err(bad("invalid search limit"));
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    if q.include.is_some() || q.after.is_some() {
+        return music::album_index(&s, &claims, &q, &headers).await;
     }
+    let bad = |message: &'static str| ApiError::new(ErrorCode::BadRequest, message);
+    let limit = search_limit(q.limit)?;
     let offset = q.offset.unwrap_or(0);
     let kinds: Vec<SearchKind> = match q.kinds.as_deref() {
         None => vec![SearchKind::Items, SearchKind::Artists, SearchKind::Tracks],
@@ -1324,19 +1360,16 @@ pub(super) async fn catalogue_search(
                 maybe(wants_tracks.then(|| track_page(ask, id))),
             )?;
             Ok::<_, ApiError>(LibraryHits {
-                library: SearchLibrary {
-                    id: library.id.clone(),
-                    name: library.name.clone(),
-                    media_type: library.media_type.as_str().into(),
-                },
+                library: library.into(),
                 items,
                 artists,
                 tracks,
+                albums: None,
             })
         }
     }))
     .await?;
-    Ok(Json(CatalogueSearch { libraries: answers }))
+    Ok(Json(CatalogueSearch { libraries: answers }).into_response())
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, ToSchema)]

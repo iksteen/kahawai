@@ -7,9 +7,12 @@
 //! Played is a boolean, never a count. Manual marks clear resume position; progress
 //! updates it, and a nonzero report decides completion at 90%. Zero reports do not
 //! change played/recency. Tracks retain completion, but no resume offset.
+//! `updated_ms` is when the row was last decided, in the milliseconds listening
+//! is reported in: a coarser clock cannot say which of two things came last.
 /// Existing atomic watch-operation bound, also used when capturing combined coverage.
 pub const MAX_BATCH_ITEMS: usize = 2000;
 
+use crate::music::now_ms;
 use kahawai_sqlite::Database;
 use serde::Serialize;
 use sqlx::Row;
@@ -46,14 +49,28 @@ pub async fn read(
         .collect())
 }
 pub async fn mark(
-    db: &Database,
+    db: impl sqlx::SqliteExecutor<'_>,
     user: &str,
     parent: &str,
     ids: &[String],
     played: bool,
 ) -> anyhow::Result<()> {
-    sqlx::query("INSERT INTO catalogue_watch_state(user_id,item_id,parent_id,played) SELECT ?1,value,?2,?3 FROM json_each(?4) WHERE 1 ON CONFLICT(user_id,item_id) DO UPDATE SET played=excluded.played,position_ms=0,updated_at=unixepoch()")
-        .bind(user).bind(parent).bind(played).bind(serde_json::to_string(ids)?).execute(db).await?;
+    sqlx::query("INSERT INTO catalogue_watch_state(user_id,item_id,parent_id,played,updated_ms) SELECT ?1,value,?2,?3,?5 FROM json_each(?4) WHERE 1 ON CONFLICT(user_id,item_id) DO UPDATE SET played=excluded.played,position_ms=0,updated_ms=excluded.updated_ms")
+        .bind(user).bind(parent).bind(played).bind(serde_json::to_string(ids)?).bind(now_ms()).execute(db).await?;
+    Ok(())
+}
+/// A track was heard to its end at `at_ms`. Unlike [`mark`], which is somebody
+/// deciding now, this may be told long afterwards, so whatever was decided
+/// since stands, and so does what was decided in that very millisecond.
+pub async fn heard(
+    db: impl sqlx::SqliteExecutor<'_>,
+    user: &str,
+    parent: &str,
+    id: &str,
+    at_ms: i64,
+) -> anyhow::Result<()> {
+    sqlx::query("INSERT INTO catalogue_watch_state(user_id,item_id,parent_id,played,updated_ms) VALUES(?,?,?,1,?) ON CONFLICT(user_id,item_id) DO UPDATE SET played=1,position_ms=0,updated_ms=excluded.updated_ms WHERE excluded.updated_ms>catalogue_watch_state.updated_ms")
+        .bind(user).bind(id).bind(parent).bind(at_ms).execute(db).await?;
     Ok(())
 }
 
@@ -74,11 +91,11 @@ pub async fn progress(db: &Database, user: &str, reports: &[Progress]) -> anyhow
         "played": r.duration.is_some_and(|d| d > 0 && u128::from(r.position) * 10 >= u128::from(d) * 9),
         "at_start": r.position == 0,
     })).collect();
-    sqlx::query("INSERT INTO catalogue_watch_state(user_id,item_id,parent_id,position_ms,duration_ms,played)
-        SELECT ?1,json_extract(value,'$.id'),json_extract(value,'$.parent'),json_extract(value,'$.position'),json_extract(value,'$.duration'),json_extract(value,'$.played') FROM json_each(?2) WHERE 1
+    sqlx::query("INSERT INTO catalogue_watch_state(user_id,item_id,parent_id,position_ms,duration_ms,played,updated_ms)
+        SELECT ?1,json_extract(value,'$.id'),json_extract(value,'$.parent'),json_extract(value,'$.position'),json_extract(value,'$.duration'),json_extract(value,'$.played'),?3 FROM json_each(?2) WHERE 1
         ON CONFLICT(user_id,item_id) DO UPDATE SET position_ms=excluded.position_ms,duration_ms=excluded.duration_ms,
         played=CASE WHEN json_extract((SELECT value FROM json_each(?2) WHERE json_extract(value,'$.id')=excluded.item_id),'$.at_start') THEN played ELSE excluded.played END,
-        updated_at=CASE WHEN json_extract((SELECT value FROM json_each(?2) WHERE json_extract(value,'$.id')=excluded.item_id),'$.at_start') THEN updated_at ELSE unixepoch() END")
-        .bind(user).bind(serde_json::to_string(&values)?).execute(db).await?;
+        updated_ms=CASE WHEN json_extract((SELECT value FROM json_each(?2) WHERE json_extract(value,'$.id')=excluded.item_id),'$.at_start') THEN updated_ms ELSE excluded.updated_ms END")
+        .bind(user).bind(serde_json::to_string(&values)?).bind(now_ms()).execute(db).await?;
     Ok(())
 }

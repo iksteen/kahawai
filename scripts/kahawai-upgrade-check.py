@@ -97,12 +97,12 @@ try:
     running = start(new, upgraded)
     access = login(upgraded)
     with sqlite3.connect(upgraded[1] / 'hub.db') as db:
-        assert db.execute('SELECT max(version) FROM _sqlx_migrations').fetchone() == (89,)
+        assert db.execute('SELECT max(version) FROM _sqlx_migrations').fetchone() == (90,)
         assert db.execute("SELECT count(*) FROM sqlite_master WHERE name IN ('library_items','user_item_state')").fetchone() == (0,)
         assert db.execute("SELECT value FROM settings WHERE key='upgrade-fixture'").fetchone() == ('preserved',)
-        db.execute('INSERT INTO catalogue_watch_state(user_id,item_id,parent_id,position_ms,played,updated_at) VALUES(?,?,?,1234,0,42)', (user, 'new-item', 'new-item'))
+        db.execute('INSERT INTO catalogue_watch_state(user_id,item_id,parent_id,position_ms,played,updated_ms) VALUES(?,?,?,1234,0,42)', (user, 'new-item', 'new-item'))
     with sqlite3.connect(upgraded[1] / 'mediadb.db') as db:
-        assert db.execute('SELECT max(version) FROM _sqlx_migrations').fetchone() == (5,)
+        assert db.execute('SELECT max(version) FROM _sqlx_migrations').fetchone() == (15,)
         assert db.execute('SELECT count(*) FROM libraries').fetchone() == (0,)
     library = request(upgraded[2], 'POST', '/admin/v1/catalogue/libraries', {'name': 'New movies', 'media_type': 'movies', 'collection_ids': []}, access)['id']
     for file in pre.rglob('*'):

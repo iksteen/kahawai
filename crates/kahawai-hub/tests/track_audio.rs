@@ -354,3 +354,184 @@ async fn a_dead_worker_is_reported_and_retried() {
     }
     assert_eq!(m.get("", &[]).await.status, StatusCode::OK);
 }
+
+/// The index a player syncs, over HTTP: its version is the audio's, its pages
+/// revalidate, and finishing a track in the web player counts as a play.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_album_index_names_the_audio_and_a_finished_track_is_a_play() {
+    let m = Music::new(sessions()).await;
+    let call = async |method: &str, path: &str, body: serde_json::Value, held: Option<&str>| {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("authorization", &m.h.bearer)
+            .header("content-type", "application/json");
+        if let Some(etag) = held {
+            request = request.header("if-none-match", etag);
+        }
+        let body = if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        };
+        let api = m.h.api.clone();
+        let resp = api.oneshot(request.body(body).unwrap()).await.unwrap();
+        let status = resp.status();
+        let etag = resp.headers().get("etag").cloned();
+        let bytes = body_bytes(resp).await;
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, etag, json)
+    };
+    let null = serde_json::Value::Null;
+    let index = format!(
+        "/api/v1/catalogue/search?libraries={}&kinds=items&include=tracks&sort=id",
+        m.h.library_id
+    );
+    // One album and room for one: there is no second page to promise.
+    let (status, etag, found) = call("GET", &format!("{index}&limit=1"), null.clone(), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let hits = &found["libraries"][0];
+    assert_eq!(hits["library"]["id"], m.h.library_id);
+    assert!(hits["items"].is_null());
+    let page = &hits["albums"];
+    assert!(page["next"].is_null());
+    let album = &page["albums"][0];
+    assert_eq!(
+        (&album["title"], &album["artist"]),
+        (&"Record".into(), &"Band".into())
+    );
+    let track = &album["tracks"][0];
+    assert_eq!(
+        (&track["title"], &track["codec"]),
+        (&"One".into(), &"flac".into())
+    );
+    assert_eq!(track["sample_rate"], 44_100);
+    let audio = m.get("?quality=original", &[("range", "bytes=0-0")]).await;
+    let version = track["version"].as_str().unwrap();
+    assert_eq!(audio.header("etag"), format!("\"{version}-original\""));
+    let etag = etag.unwrap();
+    let held = Some(etag.to_str().unwrap());
+    let (status, again, _) = call("GET", &format!("{index}&limit=1"), null.clone(), held).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert_eq!(again.unwrap(), etag);
+    let search = "/api/v1/catalogue/search";
+    let library = &m.h.library_id;
+    for conflicting in [
+        format!("{index}&limit=0"),
+        format!("{index}&offset=1"),
+        format!("{index}&q=one"),
+        format!("{index}&artist=Band"),
+        format!("{search}?kinds=items&include=tracks&sort=id"),
+        format!("{search}?libraries={library},{library}&kinds=items&include=tracks&sort=id"),
+        format!("{search}?libraries={library}&kinds=items&include=tracks"),
+        format!("{search}?libraries={library}&kinds=tracks&include=tracks&sort=id"),
+        format!("{search}?libraries={library}&kinds=items&include=albums&sort=id"),
+        format!("{search}?libraries={library}&kinds=items&after=x"),
+        format!("{search}?libraries={library}&kinds=items&sort=id"),
+    ] {
+        let (status, ..) = call("GET", &conflicting, null.clone(), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{conflicting}");
+    }
+    let absent = index.replace(library.as_str(), "absent");
+    let (status, ..) = call("GET", &absent, null.clone(), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // A listing that did not ask for tracks is what it always was.
+    let plain = format!("{search}?libraries={library}&kinds=items");
+    let (_, etag, found) = call("GET", &plain, null.clone(), None).await;
+    assert!(etag.is_none() && found["libraries"][0].get("albums").is_none());
+    assert_eq!(found["libraries"][0]["items"]["total"], 1);
+
+    // The web player's own path: a session, reporting past 90 percent twice.
+    let start = serde_json::json!({
+        "library_id": m.h.library_id, "item_id": track["id"], "mode": "direct",
+    });
+    let (status, _, session) = call("POST", "/api/v1/playback/sessions", start, None).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let progress = format!(
+        "/api/v1/playback/sessions/{}/progress",
+        session["session_id"].as_str().unwrap()
+    );
+    let recent = "/api/v1/catalogue/feeds?kind=recently-played";
+    let unfinished = "/api/v1/catalogue/feeds?kind=continue-listening";
+    let at = |ms: u64| serde_json::json!({ "position_ms": ms });
+    call("POST", &progress, at(3000), None).await;
+    let (_, _, none) = call("GET", recent, null.clone(), None).await;
+    assert_eq!(none["albums"].as_array().unwrap().len(), 0);
+    for _ in 0..2 {
+        let (status, ..) = call("POST", &progress, at(9800), None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (_, _, played) = call("GET", recent, null.clone(), None).await;
+    assert_eq!(played["albums"][0]["album"]["id"], album["id"]);
+    assert!(played["albums"][0]["played_ms"].is_i64());
+    assert!(played["albums"][0]["resume"].is_null());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM music_plays")
+        .fetch_one(&m.h.db)
+        .await
+        .unwrap();
+    assert_eq!(count, 1, "one session is one listen");
+    let (_, _, rows) = call("GET", unfinished, null.clone(), None).await;
+    assert_eq!(rows["albums"].as_array().unwrap().len(), 0);
+
+    // And the native player's.
+    let report = serde_json::json!({ "client_id": "phone", "events": [
+        { "type": "progress", "track_id": track["id"], "position_ms": 4321, "at_ms": 1000, "seq": 1 },
+    ]});
+    let (status, ..) = call("POST", "/api/v1/playback/listening-events", report, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, _, rows) = call("GET", unfinished, null.clone(), None).await;
+    assert_eq!(rows["albums"][0]["resume"]["position_ms"], 4321);
+    assert_eq!(rows["albums"][0]["library_id"], m.h.library_id);
+    // Every feed pages, counts and filters alike.
+    for (kind, listed) in [
+        ("continue-listening", 1),
+        ("recently-played", 1),
+        ("rediscover", 0), // heard a moment ago
+    ] {
+        let feed = format!("/api/v1/catalogue/feeds?kind={kind}");
+        let (_, _, row) = call(
+            "GET",
+            &format!("{feed}&library={library}"),
+            null.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(row["total"], listed, "{kind}");
+        assert_eq!(row["albums"].as_array().unwrap().len(), listed);
+        let past = format!("{feed}&limit=1&offset=1");
+        let (_, _, row) = call("GET", &past, null.clone(), None).await;
+        assert_eq!(row["albums"].as_array().unwrap().len(), 0, "{kind}");
+        assert_eq!((&row["total"], &row["offset"]), (&listed.into(), &1.into()));
+        let (status, ..) = call("GET", &format!("{feed}&library=absent"), null.clone(), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{kind}");
+        let (status, ..) = call("GET", &format!("{feed}&limit=201"), null.clone(), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{kind}");
+    }
+    for bad in ["", "?kind=recent", "?kind=recently-played&seed=x"] {
+        let feed = format!("/api/v1/catalogue/feeds{bad}");
+        let (status, ..) = call("GET", &feed, null.clone(), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let dismiss = serde_json::json!({ "client_id": "phone", "events": [
+        { "type": "dismiss", "album_id": album["id"], "at_ms": 2000, "seq": 2 },
+    ]});
+    for _ in 0..2 {
+        let events = "/api/v1/playback/listening-events";
+        let (status, ..) = call("POST", events, dismiss.clone(), None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    let (_, _, rows) = call("GET", unfinished, null.clone(), None).await;
+    assert_eq!(rows["total"], 0);
+    let nobody = serde_json::json!({ "client_id": "", "events": [] });
+    let (status, ..) = call("POST", "/api/v1/playback/listening-events", nobody, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let bad = serde_json::json!({ "client_id": "phone", "events": [
+        { "type": "play", "id": "x", "track_id": album["id"], "at_ms": 1 },
+    ]});
+    let (status, _, error) = call("POST", "/api/v1/playback/listening-events", bad, None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(
+        error["message"].as_str().unwrap().contains("event 0"),
+        "{error}"
+    );
+}

@@ -37,7 +37,8 @@ fn audio_type(container: Option<&str>) -> &'static str {
 /// account's bandwidth cap has no such margin and holds the whole file, index
 /// and tags included: the best quality that averages under it is sent, so a
 /// cap of 128 gets `opus-96`, and the track is refused where none does.
-/// `X-Kahawai-Audio` states what was delivered. No playback session is opened.
+/// `X-Kahawai-Audio` states what was delivered. No playback session is opened:
+/// report listening to `/api/v1/playback/listening-events`.
 #[utoipa::path(
     get, path = "/api/v1/catalogue/libraries/{id}/items/{item_id}/audio", tag = "Playback media",
     security(("bearer_auth" = []), ("media_token" = [])),

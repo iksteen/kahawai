@@ -1251,7 +1251,7 @@ async fn home_feeds_use_private_visible_history_and_native_episode_order() {
     );
     assert_eq!(page["items"][0]["parent_title"], "Show");
     // Temporal recency wins over the highest episode when watching out of order.
-    sqlx::query("UPDATE catalogue_watch_state SET updated_at=updated_at+1 WHERE item_id=?")
+    sqlx::query("UPDATE catalogue_watch_state SET updated_ms=updated_ms+1 WHERE item_id=?")
         .bind(&ids[0])
         .execute(f.registry.db())
         .await
@@ -1270,7 +1270,7 @@ async fn home_feeds_use_private_visible_history_and_native_episode_order() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE catalogue_watch_state SET updated_at=1")
+    sqlx::query("UPDATE catalogue_watch_state SET updated_ms=1")
         .execute(f.registry.db())
         .await
         .unwrap();

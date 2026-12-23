@@ -11,6 +11,7 @@
 mod catalogue;
 mod copies;
 mod enrichment;
+mod listening;
 mod work;
 
 use std::collections::BTreeMap;
@@ -109,6 +110,7 @@ pub struct NetOptions {
     version = "3.2.0",
     paths(
         catalogue::audio::track_audio,
+        catalogue::music::catalogue_feeds, listening::listening_events,
         catalogue::feeds::catalogue_continue, catalogue::feeds::catalogue_up_next,
         catalogue::collections, catalogue::libraries, catalogue::create_library, catalogue::refresh_library,
         catalogue::set_collections, catalogue::delete_library, catalogue::item, catalogue::playback::catalogue_playback, catalogue::playback::catalogue_next, catalogue::playback::session_fonts, catalogue::playback::session_font, catalogue::playback::session_subtitle, catalogue::catalogue_children, catalogue::catalogue_seasons, catalogue::catalogue_season_items, catalogue::catalogue_set_watched, catalogue::catalogue_search, catalogue::catalogue_artwork, catalogue::catalogue_cast_artwork, catalogue::catalogue_artist_artwork,
@@ -171,7 +173,7 @@ pub struct NetOptions {
         admin_item_log,
         admin_segments_status
     ),
-    components(schemas(catalogue::ArtworkKind)),
+    components(schemas(catalogue::ArtworkKind, catalogue::music::FeedKind)),
     modifiers(&BearerSecurity)
 )]
 struct ApiDoc;
@@ -392,6 +394,7 @@ pub fn router(
         .merge(admin)
         .merge(catalogue::playback_routes(&state))
         .merge(catalogue::routes(&state))
+        .merge(listening::routes(&state))
         .merge(enrichment::artwork_routes(&state))
         .route("/health", get(health))
         .route("/metrics", get(metrics))
@@ -4224,6 +4227,18 @@ async fn post_progress(
         crate::watch::progress(state.registry.db(), &claims.sub, &reports)
             .await
             .map_err(internal)?;
+        if captured.track && finished {
+            // Once per session, however many reports follow the 90% mark.
+            let now = crate::music::now_ms();
+            let play = crate::music::ListeningEvent::Play {
+                id: session.id.clone(),
+                track_id: session.item_id.clone(),
+                at_ms: now,
+            };
+            crate::music::record(state.registry.db(), &claims.sub, "web", &[play], now)
+                .await
+                .map_err(internal)?;
+        }
         session
             .last_position_ms
             .store(body.position_ms, std::sync::atomic::Ordering::Relaxed);
@@ -4790,6 +4805,8 @@ mod tests {
                 "get",
                 "/api/v1/catalogue/libraries/{id}/artists/{key}/artwork",
             ),
+            ("get", "/api/v1/catalogue/feeds"),
+            ("post", "/api/v1/playback/listening-events"),
             ("get", "/health"),
             ("get", "/metrics"),
             ("get", "/api/v1/bootstrap"),
@@ -4890,7 +4907,7 @@ mod tests {
 
         assert_eq!(actual, expected);
         assert_eq!(document["openapi"], "3.2.0");
-        // What a client must know to resume and label a track.
+        // What a client must know to resume, revalidate and label a track.
         let audio =
             &document["paths"]["/api/v1/catalogue/libraries/{id}/items/{item_id}/audio"]["get"];
         let takes = |operation: &serde_json::Value, header: &str| {
@@ -4914,6 +4931,11 @@ mod tests {
         }
         for media in ["audio/mp4", "audio/flac", "audio/mpeg"] {
             assert!(audio["responses"]["200"]["content"].get(media).is_some());
+        }
+        let search = &document["paths"]["/api/v1/catalogue/search"]["get"];
+        assert!(takes(search, "if-none-match"));
+        for status in ["200", "304"] {
+            assert!(search["responses"][status]["headers"].get("etag").is_some());
         }
         assert!(document["paths"].get("/api/v1/items/{id}").is_none());
         let client_media = &document["components"]["schemas"]["ClientMediaInfo"];
