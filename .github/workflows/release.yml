@@ -161,6 +161,11 @@ jobs:
       # One formula supplies core plus all gst-* plugin families on current
       # Homebrew: https://formulae.brew.sh/formula/gstreamer
       - run: brew install gstreamer tesseract protobuf cmake pkgconf
+      # Build scripts write the libraries' versioned Cellar paths into target, so
+      # a cache from before a Homebrew upgrade does not link.
+      - name: Record media versions
+        id: media
+        run: echo "versions=$(brew list --versions gstreamer leptonica tesseract | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
       - name: Cache cargo registry and target
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -169,10 +174,10 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: macos-15-release-browser-rust-1.97.1-${{ hashFiles('Cargo.lock') }}
+          key: macos-15-release-browser-rust-1.97.1-${{ steps.media.outputs.versions }}${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            macos-15-release-browser-rust-1.97.1-
-            macos-15-browser-rust-1.97.1-
+            macos-15-release-browser-rust-1.97.1-${{ steps.media.outputs.versions }}
+            macos-15-browser-rust-1.97.1-${{ steps.media.outputs.versions }}
       - run: npm ci
         working-directory: web
       - run: npm run build
