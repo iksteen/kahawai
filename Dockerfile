@@ -16,14 +16,14 @@ ARG NODE_VERSION=24.19.0
 # on a fragment whose first buffer has no PTS, and on an unwrapped
 # running time when a segment is added. Both panic inside an FFI
 # callback, which cannot unwind.
-ARG GST_PLUGINS_RS_VERSION=gstreamer-1.28.9
-ARG GST_PLUGINS_RS_REV=5d373ca6853603b5ca7a3167098c75847683d0b9
+ARG GST_PLUGINS_RS_VERSION=gstreamer-1.28.10
+ARG GST_PLUGINS_RS_REV=d0857091eee3c8f8628e2769bee753c23b66f62c
 # The whole GStreamer stack — core, base, good, bad, ugly, libav —
 # comes from this tag, patched with patches/gstreamer. None of Ubuntu's
 # gstreamer packages are installed: one tree means one version, one ABI,
 # and the fixes in patches/ apply to everything that could load them.
-ARG GSTREAMER_VERSION=1.28.9
-ARG GSTREAMER_REV=3ced45da096032bdac8e0922faa492a079c3180e
+ARG GSTREAMER_VERSION=1.28.10
+ARG GSTREAMER_REV=fea5694389465beb0db27ded66e40c9be4e705bf
 
 FROM rust:${RUST_VERSION}-bookworm AS rust-toolchain
 FROM node:${NODE_VERSION}-bookworm-slim AS node-toolchain

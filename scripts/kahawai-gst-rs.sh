@@ -14,7 +14,7 @@
 # and say so where they do.
 
 # The gst-plugins-rs release to build hlssink3 from.
-RS_TAG=gstreamer-1.28.9
+RS_TAG=gstreamer-1.28.10
 
 # Patches in patches/gst-plugins-rs that NO gst-plugins-rs release carries
 # yet. A system's hlssink3 therefore cannot have them however new it is,
