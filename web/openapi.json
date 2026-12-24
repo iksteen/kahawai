@@ -7,9 +7,9 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "0.0.0-dev"
+    "version": "0.0.30-rc.1"
   },
-  "x-kahawai-source-sha256": "8a4dfba552ebbada531087d7b1778ea50419abbfaee1e7dc3cd88d09a78f8f61",
+  "x-kahawai-source-sha256": "486d8dcf56eb30dc86095152aec13770dc36acc1a42fbcd2bd23735f93a768c1",
   "paths": {
     "/admin/v1/catalogue/collections": {
       "get": {
