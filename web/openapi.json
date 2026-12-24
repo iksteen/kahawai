@@ -9,7 +9,7 @@
     },
     "version": "0.0.0-dev"
   },
-  "x-kahawai-source-sha256": "8a4dfba552ebbada531087d7b1778ea50419abbfaee1e7dc3cd88d09a78f8f61",
+  "x-kahawai-source-sha256": "31b179372d8364939f06b59f19f022acf2eeb91c4904ec79c2bc995ed23ca4bc",
   "paths": {
     "/admin/v1/catalogue/collections": {
       "get": {

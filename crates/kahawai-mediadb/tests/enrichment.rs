@@ -268,6 +268,53 @@ async fn weak_review_manual_pin_and_late_response_preserve_stable_identity() {
             .is::<StaleEnrichment>()
     );
 }
+/// A lane sleeps until `enrichment_next_due`, so a job it may not claim must
+/// not read as due: that is a loop with no pause in it.
+#[tokio::test]
+async fn an_open_snapshot_puts_the_lane_to_sleep() {
+    let (_dir, store, col, _) = fixture().await;
+    store
+        .create_library("Movies", MediaType::Movies, &[col])
+        .await
+        .unwrap();
+    let due = store.enrichment_next_due("tmdb").await.unwrap().unwrap();
+    assert!(due <= 10, "the fixture's job is not due");
+
+    // The mediahost lost its state: a new epoch, and no records yet.
+    let offered = kahawai_proto::v1::CatalogCollection {
+        epoch: "another epoch".into(),
+        ..offer("films", MediaType::Movies, 0)
+    };
+    let (_, cursor) = store.offer_collection("host", &offered).await.unwrap();
+    assert!(cursor.snapshot);
+    assert!(
+        store
+            .claim_enrichment("tmdb", 10, 20)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.enrichment_next_due("tmdb").await.unwrap(), None);
+
+    // The snapshot completes with the same file, and the job is due again.
+    let mut landed = delta(
+        "films",
+        true,
+        true,
+        1,
+        vec![file(1, "The Matrix (1999).mkv")],
+    );
+    landed.epoch = "another epoch".into();
+    store.apply_catalogue("host", &landed).await.unwrap();
+    assert!(store.enrichment_next_due("tmdb").await.unwrap().is_some());
+    assert!(
+        store
+            .claim_enrichment("tmdb", 10, 20)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
 #[tokio::test]
 async fn expired_claim_reopens_after_restart_and_membership_removal_prevents_completion() {
     let (dir, store, col, item) = fixture().await;
