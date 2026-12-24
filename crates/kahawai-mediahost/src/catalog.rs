@@ -33,8 +33,13 @@
 //! an application upgrade schedules fresh results instead of treating an old
 //! analyzer's answer as permanently complete.
 //! `completed_generation` distinguishes a fresh/aborted first scan from a
-//! catalogue with a complete prior manifest. Only the former delays offers;
-//! ordinary process restarts can reconnect from SQLite while rescanning.
+//! catalogue with a complete prior manifest. A collection is offered either
+//! way, but only the latter answers a hub's cursor: a new collection stays
+//! empty on the hub until its first scan completes, and one whose state was
+//! lost keeps the hub's old projection until then. A scan completes even when a
+//! root was unavailable: rows already stored for that root are retained, but
+//! after lost state there are none, and the hub drops that root's files until
+//! it is back. Ordinary process restarts stream from SQLite while rescanning.
 //! `scanning` and the generations are the whole of what a scan writes about
 //! itself; its file counts are a progress line and live in the runtime
 //! (`scan::ScanCounters`), so a rescan that changes nothing commits twice.
@@ -2638,7 +2643,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn offers_wait_only_until_the_first_scan_completes() {
+    async fn only_the_first_scan_leaves_a_collection_incomplete() {
         let state = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let config = collection(root.path());

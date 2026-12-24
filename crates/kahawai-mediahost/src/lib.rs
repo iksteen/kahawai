@@ -16,8 +16,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use kahawai_proto::v1::mediahost_link_client::MediahostLinkClient;
 use kahawai_proto::v1::{
-    AnnounceCollection, CatalogDelta, CatalogOffer, Heartbeat, Hello, HostToHub, HubToHost,
-    host_to_hub, hub_to_host,
+    AnnounceCollection, CatalogCursor, CatalogDelta, CatalogOffer, Heartbeat, Hello, HostToHub,
+    HubToHost, host_to_hub, hub_to_host,
 };
 use kahawai_proto::{PROTOCOL_MAJOR, PROTOCOL_MINOR};
 use prost::Message as _;
@@ -755,45 +755,16 @@ impl LocalRuntime {
     }
 }
 
-async fn ready_catalog_offer(
-    runtime: &LocalRuntime,
-    selected: &[CollectionConfig],
-    tx: &tokio::sync::mpsc::Sender<HostToHub>,
-) -> Result<CatalogOffer> {
-    let mut versions = runtime.catalog_versions.clone();
-    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
-    // Consume Tokio's immediate first tick. Hello itself establishes
-    // liveness; subsequent ticks keep a genuinely long first scan alive.
-    heartbeat.tick().await;
-    loop {
-        let ready = {
-            let versions = versions.borrow_and_update();
-            selected.iter().all(|collection| {
-                versions
-                    .get(&collection.name)
-                    .is_some_and(|(_, _, complete)| *complete)
-            })
-        };
-        if ready {
-            return Ok(CatalogOffer {
-                collections: runtime.catalog.offers(selected).await?,
-            });
-        }
-        tokio::select! {
-            changed = versions.changed() => {
-                changed.context("local catalogue version publisher stopped")?;
-            }
-            _ = heartbeat.tick() => {
-                send_link_message(tx, HostToHub {
-                    msg: Some(host_to_hub::Msg::Heartbeat(Heartbeat {})),
-                }).await?;
-            }
-        }
-    }
-}
-
+/// One link's catalogue streams. Every selected collection is offered as soon
+/// as the link opens, so the hub lists a new one at once and the link serves
+/// reads for the others. The answer to a hub's cursor is what waits: a stream
+/// ends by reconciling away whatever it did not name, and before the first
+/// scan completes the catalogue cannot name everything.
 struct CatalogSyncQueue {
+    /// Collections with a stream running or a cursor waiting.
     active: std::collections::HashSet<String>,
+    /// Cursors whose collection has not completed its first scan.
+    waiting: std::collections::HashMap<String, (CollectionConfig, CatalogCursor)>,
     tasks: tokio::task::JoinSet<(String, Result<(String, u64)>)>,
     limit: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -802,10 +773,83 @@ impl CatalogSyncQueue {
     fn new() -> Self {
         Self {
             active: Default::default(),
+            waiting: Default::default(),
             tasks: tokio::task::JoinSet::new(),
             limit: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         }
     }
+
+    /// Take a hub's cursor. `schedule_catalog_updates` starts its stream once
+    /// the collection is complete, which is usually immediately.
+    fn request(&mut self, selected: &[CollectionConfig], cursor: CatalogCursor) -> Result<()> {
+        let collection = selected
+            .iter()
+            .find(|collection| collection.name == cursor.collection_id)
+            .with_context(|| {
+                format!(
+                    "hub requested unshared collection {:?}",
+                    cursor.collection_id
+                )
+            })?;
+        anyhow::ensure!(
+            self.active.insert(collection.name.clone()),
+            "hub requested a second concurrent catalogue sync"
+        );
+        self.waiting
+            .insert(collection.name.clone(), (collection.clone(), cursor));
+        Ok(())
+    }
+
+    fn start_completed(
+        &mut self,
+        catalog: &catalog::Catalog,
+        outbound: &tokio::sync::mpsc::Sender<HostToHub>,
+        advertised: &catalog::VersionState,
+    ) {
+        let completed = self.waiting.extract_if(|name, _| {
+            advertised
+                .get(name)
+                .is_some_and(|(_, _, complete)| *complete)
+        });
+        for (name, (collection, cursor)) in completed {
+            let catalog = catalog.clone();
+            let outbound = outbound.clone();
+            let link_limit = self.limit.clone();
+            self.tasks.spawn(async move {
+                let result =
+                    answer_catalog_cursor(&catalog, &outbound, &collection, cursor, link_limit)
+                        .await;
+                (name, result)
+            });
+        }
+    }
+}
+
+async fn answer_catalog_cursor(
+    catalog: &catalog::Catalog,
+    outbound: &tokio::sync::mpsc::Sender<HostToHub>,
+    collection: &CollectionConfig,
+    cursor: CatalogCursor,
+    link_limit: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<(String, u64)> {
+    let offer = catalog
+        .offers(std::slice::from_ref(collection))
+        .await?
+        .remove(0);
+    let snapshot = cursor.snapshot
+        || cursor.epoch != offer.epoch
+        || cursor.version < offer.oldest_replayable_version
+        || cursor.version > offer.current_version;
+    let start = if snapshot { 0 } else { cursor.version };
+    send_catalog_pages(
+        catalog,
+        outbound,
+        &collection.name,
+        start,
+        snapshot,
+        link_limit,
+    )
+    .await
 }
 
 fn schedule_catalog_updates(
@@ -816,6 +860,7 @@ fn schedule_catalog_updates(
     advertised: &catalog::VersionState,
     queue: &mut CatalogSyncQueue,
 ) {
+    queue.start_completed(catalog, outbound, advertised);
     for collection in selected {
         let Some((epoch, cursor)) = sent.get(&collection.name) else {
             continue;
@@ -1038,9 +1083,9 @@ async fn link_once_v4(
     send_link_message(
         &tx,
         HostToHub {
-            msg: Some(host_to_hub::Msg::CatalogOffer(
-                ready_catalog_offer(runtime, &selected, &tx).await?,
-            )),
+            msg: Some(host_to_hub::Msg::CatalogOffer(CatalogOffer {
+                collections: runtime.catalog.offers(&selected).await?,
+            })),
         },
     )
     .await?;
@@ -1109,28 +1154,16 @@ async fn link_once_v4(
             }
             message = inbound.message() => match message? {
                 Some(HubToHost { msg: Some(hub_to_host::Msg::CatalogCursor(cursor)) }) => {
-                    let config = selected.iter()
-                        .find(|collection| collection.name == cursor.collection_id)
-                        .with_context(|| format!("hub requested unshared collection {:?}", cursor.collection_id))?;
-                    let offer = runtime.catalog.offers(std::slice::from_ref(config)).await?
-                        .remove(0);
-                    let snapshot = cursor.snapshot
-                        || cursor.epoch != offer.epoch
-                        || cursor.version < offer.oldest_replayable_version
-                        || cursor.version > offer.current_version;
-                    let start = if snapshot { 0 } else { cursor.version };
-                    anyhow::ensure!(catalog_syncs.active.insert(cursor.collection_id.clone()),
-                        "hub requested a second concurrent catalogue sync");
-                    let catalog = runtime.catalog.clone();
-                    let outbound = tx.clone();
-                    let link_limit = catalog_syncs.limit.clone();
-                    let collection_id = cursor.collection_id;
-                    catalog_syncs.tasks.spawn(async move {
-                        let result = send_catalog_pages(
-                            &catalog, &outbound, &collection_id, start, snapshot, link_limit
-                        ).await;
-                        (collection_id, result)
-                    });
+                    catalog_syncs.request(&selected, cursor)?;
+                    let advertised = catalog_versions.borrow_and_update();
+                    schedule_catalog_updates(
+                        &runtime.catalog,
+                        &tx,
+                        &selected,
+                        &sent,
+                        &advertised,
+                        &mut catalog_syncs,
+                    );
                 }
                 Some(HubToHost { msg: Some(hub_to_host::Msg::CatalogAck(ack)) }) => {
                     runtime.catalog.acknowledge(&hub.id, &ack.collection_id, &ack.epoch, ack.version).await?;
@@ -1451,9 +1484,9 @@ async fn run_local_link(
     send_link_message(
         &tx,
         HostToHub {
-            msg: Some(host_to_hub::Msg::CatalogOffer(
-                ready_catalog_offer(&runtime, &collections, &tx).await?,
-            )),
+            msg: Some(host_to_hub::Msg::CatalogOffer(CatalogOffer {
+                collections: runtime.catalog.offers(&collections).await?,
+            })),
         },
     )
     .await
@@ -1521,27 +1554,16 @@ async fn run_local_link(
             msg = rx.recv() => {
                 match msg {
                     Some(Ok(HubToHost { msg: Some(hub_to_host::Msg::CatalogCursor(cursor)) })) => {
-                        let config = runtime.collections.iter()
-                            .find(|collection| collection.name == cursor.collection_id)
-                            .context("local hub requested unknown collection")?;
-                        let offer = runtime.catalog.offers(std::slice::from_ref(config)).await?
-                            .remove(0);
-                        let snapshot = cursor.snapshot || cursor.epoch != offer.epoch
-                            || cursor.version < offer.oldest_replayable_version
-                            || cursor.version > offer.current_version;
-                        anyhow::ensure!(catalog_syncs.active.insert(cursor.collection_id.clone()),
-                            "local hub requested a second concurrent catalogue sync");
-                        let catalog = runtime.catalog.clone();
-                        let outbound = tx.clone();
-                        let link_limit = catalog_syncs.limit.clone();
-                        let collection = cursor.collection_id;
-                        let start = if snapshot { 0 } else { cursor.version };
-                        catalog_syncs.tasks.spawn(async move {
-                            let result = send_catalog_pages(
-                                &catalog, &outbound, &collection, start, snapshot, link_limit
-                            ).await;
-                            (collection, result)
-                        });
+                        catalog_syncs.request(&runtime.collections, cursor)?;
+                        let advertised = catalog_versions.borrow_and_update();
+                        schedule_catalog_updates(
+                            &runtime.catalog,
+                            &tx,
+                            &runtime.collections,
+                            &sent,
+                            &advertised,
+                            &mut catalog_syncs,
+                        );
                     }
                     Some(Ok(HubToHost { msg: Some(hub_to_host::Msg::CatalogAck(ack)) })) => {
                         runtime.catalog.acknowledge("local", &ack.collection_id, &ack.epoch, ack.version).await?;
@@ -2752,6 +2774,118 @@ mod scheduler_integration_tests {
             panic!("follow-up sync did not send a catalogue delta")
         };
         assert_eq!(delta.through_version, 2);
+    }
+
+    /// A new collection is announced at once and stays empty until its first
+    /// scan completes. The collections beside it sync in the meantime.
+    #[tokio::test]
+    async fn a_new_collection_is_announced_empty_until_its_first_scan_completes() {
+        use kahawai_proto::v1::{CatalogCursor, CatalogDelta, HubToHost, host_to_hub, hub_to_host};
+        let state = tempfile::tempdir().unwrap();
+        let (old_root, new_root) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let collection = |name: &str, root: &tempfile::TempDir| CollectionConfig {
+            name: name.into(),
+            media_type: "movies".into(),
+            roots: vec![root.path().to_path_buf()],
+        };
+        let collections = vec![collection("old", &old_root), collection("new", &new_root)];
+        // Unreadable on purpose: an error record is content too, and needs no
+        // media stack.
+        std::fs::write(new_root.path().join("Film (2000).mkv"), b"junk").unwrap();
+        let catalog = super::catalog::Catalog::open(state.path(), &collections[..1])
+            .await
+            .unwrap();
+        let generation = catalog.begin_scan("old").await.unwrap();
+        catalog
+            .finish_scan("old", generation, &Default::default())
+            .await
+            .unwrap();
+        drop(catalog);
+
+        let scheduler = scheduler::Scheduler::new(&collections, &Default::default()).unwrap();
+        let tokens: Vec<_> = collections
+            .iter()
+            .flat_map(CollectionConfig::resolved_roots)
+            .map(|root| root.token)
+            .collect();
+        let hold = scheduler.enter_interactive(
+            scheduler.resources(tokens.iter().map(String::as_str), false),
+            "hold the first scan",
+        );
+        let runtime = super::LocalRuntime::start_with_scheduler(
+            state.path(),
+            collections.clone(),
+            0,
+            scheduler.clone(),
+            false,
+        )
+        .await
+        .unwrap();
+        let (tx, mut from_host) = tokio::sync::mpsc::channel(32);
+        let (to_host, rx) = tokio::sync::mpsc::channel(32);
+        let link = tokio::spawn(super::run_local_link(runtime.clone(), collections, tx, rx));
+
+        // One deadline for the whole wait: heartbeats keep a silent link lively.
+        async fn next(
+            from_host: &mut tokio::sync::mpsc::Receiver<kahawai_proto::v1::HostToHub>,
+        ) -> host_to_hub::Msg {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                loop {
+                    let message = from_host.recv().await.expect("the link closed");
+                    let message = message.msg.unwrap();
+                    if !matches!(
+                        message,
+                        host_to_hub::Msg::Heartbeat(_) | host_to_hub::Msg::DiscoveryStatus(_)
+                    ) {
+                        return message;
+                    }
+                }
+            })
+            .await
+            .expect("the link went quiet")
+        }
+        let host_to_hub::Msg::CatalogOffer(offer) = next(&mut from_host).await else {
+            panic!("the link did not open with an offer")
+        };
+        let offered: Vec<_> = offer.collections.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(offered, ["old", "new"]);
+
+        // Ask for the new one first: it must not stand in front of the other.
+        for offered in offer.collections.iter().rev() {
+            to_host
+                .send(Ok(HubToHost {
+                    msg: Some(hub_to_host::Msg::CatalogCursor(CatalogCursor {
+                        collection_id: offered.id.clone(),
+                        epoch: offered.epoch.clone(),
+                        version: 0,
+                        snapshot: true,
+                    })),
+                }))
+                .await
+                .unwrap();
+        }
+        let delta = |message| -> CatalogDelta {
+            let host_to_hub::Msg::CatalogDelta(delta) = message else {
+                panic!("expected a catalogue delta, got {message:?}")
+            };
+            delta
+        };
+        let old = delta(next(&mut from_host).await);
+        assert_eq!((old.collection_id.as_str(), old.done), ("old", true));
+        // Not even an empty snapshot: `done` would reconcile away what a hub
+        // still knows of a collection whose mediahost lost its state.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(300), next(&mut from_host))
+                .await
+                .is_err(),
+            "the new collection was streamed before its first scan completed"
+        );
+        drop(hold);
+        let new = delta(next(&mut from_host).await);
+        assert_eq!((new.collection_id.as_str(), new.done), ("new", true));
+        assert_eq!(new.records.len(), 1);
+        assert_eq!(new.records[0].kind, "file_error");
+        link.abort();
     }
 
     #[tokio::test]

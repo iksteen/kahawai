@@ -141,7 +141,9 @@ audio/video byte separation for manual playback testing; see
       results persist locally and replicate to every subscribed hub
 - [x] MH-10 Protocol 4 local catalogue: per-collection epoch/version, current
       rows plus tombstones, hub-supplied durable cursors, incremental replay or
-      full live snapshot. Committed versions push each connected hub to resume
+      full live snapshot. A new collection is announced at once and stays
+      empty on the hub until its first scan completes, without holding up the
+      others or playback. Committed versions push each connected hub to resume
       from its own cursor without polling; hub ACKs are independent and
       reconnect never walks the filesystem. Snapshot pages hold a query-only
       reader transaction, so a slow hub cannot pin the writer and block

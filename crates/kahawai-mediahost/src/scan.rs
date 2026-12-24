@@ -48,7 +48,7 @@ pub struct ScanCounts {
 /// every refresh was one fsynced autocommit — fifty-odd per no-change walk of
 /// a large music collection on a NAS whose fsync costs 40–240 ms. The
 /// `scanning` flag and the generations stay in the catalogue; they are what
-/// offers and the replay floor are decided on.
+/// answering a hub's cursor and the replay floor are decided on.
 #[derive(Debug, Clone, Default)]
 pub struct ScanCounters(
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, ScanCounts>>>,
