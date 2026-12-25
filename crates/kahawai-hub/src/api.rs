@@ -3256,7 +3256,7 @@ fn session_refusal(e: anyhow::Error) -> ApiError {
     // prose above it. Reading the code and writing the sentence is the only
     // spelling that cannot be undone from a distance.
     let message = match code {
-        ErrorCode::SourceOffline => "the machine holding this file is not connected right now",
+        ErrorCode::SourceOffline => "the machine holding this file is not answering right now",
         // It has to name the action, because the screen it lands on offers
         // none: the player prints this sentence and a way home, and standing
         // by instead would claim the machine holding the file is unreachable.

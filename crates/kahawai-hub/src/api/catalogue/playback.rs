@@ -211,7 +211,7 @@ pub(crate) async fn catalogue_playback(
             detail.query.unavailable = Some(ApiErrorBody::new(
                 error.code(),
                 if error.code() == ErrorCode::SourceOffline {
-                    "the machine holding this file is not connected right now"
+                    "the machine holding this file is not answering right now"
                 } else {
                     "this item has no playable rendition"
                 },

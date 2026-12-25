@@ -9,7 +9,7 @@
     },
     "version": "0.0.0-dev"
   },
-  "x-kahawai-source-sha256": "31b179372d8364939f06b59f19f022acf2eeb91c4904ec79c2bc995ed23ca4bc",
+  "x-kahawai-source-sha256": "1d605d9863fc96aa5a86b49ccc3c13a83e787196dd949cebe43d0738d416c8c1",
   "paths": {
     "/admin/v1/catalogue/collections": {
       "get": {
@@ -6443,7 +6443,7 @@
             }
           },
           "503": {
-            "description": "The machine holding the file is not connected: `source_offline`",
+            "description": "The machine holding the file is not answering: `source_offline`",
             "headers": {
               "X-Request-Id": {
                 "schema": {

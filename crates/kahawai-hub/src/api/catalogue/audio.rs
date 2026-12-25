@@ -75,7 +75,7 @@ fn audio_type(container: Option<&str>) -> &'static str {
         (status = 404, body = ApiErrorBody),
         (status = 409, description = "Refused about the track, and forever: `unplayable`. Or about the account, until its limit is raised: `bandwidth_cap`", body = ApiErrorBody),
         (status = 416, description = "Invalid or unsatisfiable byte range", headers(("content-range" = String))),
-        (status = 503, description = "The machine holding the file is not connected: `source_offline`", body = ApiErrorBody)
+        (status = 503, description = "The machine holding the file is not answering: `source_offline`", body = ApiErrorBody)
     )
 )]
 pub(crate) async fn track_audio(

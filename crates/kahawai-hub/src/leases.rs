@@ -5,11 +5,11 @@
 //! matching token. Dropping the lease closes the channel, which is how the
 //! host learns the lease ended — no explicit close message.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use kahawai_proto::v1::{ByteChunk, ReadRequest};
 use rand_core::{OsRng, RngCore};
 use tokio::sync::{mpsc, oneshot};
@@ -22,9 +22,21 @@ pub type LocalAdmission = Arc<
         + Sync,
 >;
 
-/// Read granularity: big enough to amortize round trips, small enough that
-/// an abandoned HTTP request wastes at most one block.
-const BLOCK: u64 = 4 * 1024 * 1024;
+/// What is asked for at a time. An abandoned HTTP request wastes at most the
+/// blocks on their way.
+const BLOCK: u64 = 2 * 1024 * 1024;
+
+/// Blocks on their way at once. With one, the link stands idle for a round
+/// trip after each. Measured over a simulated 400 Mbit/s link with a 4 ms
+/// round trip, as a share of its rate: 62 % for 2 MiB one by one, 67 % for
+/// 4 MiB one by one, 75 % for two of 2 MiB, and no more for two of 4 MiB.
+const AHEAD: usize = 2;
+
+/// What a mediahost sends at a time (`CHUNK` in its `serve.rs`).
+const CHUNK: u64 = 256 * 1024;
+
+/// Chunks held for a reader that has not taken them.
+const HELD: usize = AHEAD * (BLOCK / CHUNK) as usize;
 
 /// What the ByteChannel service pumps: the request stream to return to the
 /// host, and the sender for its inbound chunks.
@@ -44,72 +56,117 @@ struct LeaseInner {
     chunk_rx: tokio::sync::Mutex<mpsc::Receiver<ByteChunk>>,
 }
 
+/// A block that was asked for, and the room kept for it.
+struct Coming<'a> {
+    room: mpsc::PermitIterator<'a, Result<bytes::Bytes, std::io::Error>>,
+    len: u64,
+    served: u64,
+    /// Short chunks may outnumber the room for them. The last place is kept
+    /// for all that is left, never waited for.
+    rest: Vec<u8>,
+}
+
+impl Coming<'_> {
+    fn take(&mut self, data: Vec<u8>) {
+        self.served += data.len() as u64;
+        if self.room.len() > 1 {
+            if let Some(permit) = self.room.next() {
+                permit.send(Ok(bytes::Bytes::from(data)));
+            }
+        } else {
+            self.rest.extend_from_slice(&data);
+        }
+    }
+
+    /// Whether it fell short of what was asked.
+    fn finish(&mut self) -> bool {
+        if !self.rest.is_empty()
+            && let Some(permit) = self.room.next()
+        {
+            permit.send(Ok(bytes::Bytes::from(std::mem::take(&mut self.rest))));
+        }
+        self.served < self.len
+    }
+
+    fn fail(&mut self, why: String) {
+        if let Some(permit) = self.room.next() {
+            permit.send(Err(std::io::Error::other(why)));
+        }
+    }
+}
+
 /// Cloneable handle; all clones share one sequential byte channel.
 #[derive(Clone)]
 pub struct Lease(Arc<LeaseInner>);
 
 impl Lease {
     /// Stream `len` bytes starting at `offset`. Reads are serialized per
-    /// lease; blocks are requested one at a time so an abandoned consumer
-    /// stops the transfer at the next block boundary.
+    /// lease; an abandoned consumer stops the transfer once the blocks
+    /// already asked for are in.
+    ///
+    /// A block is only requested once there is room to hold all of it, so
+    /// what a mediahost sends is always taken off the wire at once. Every
+    /// lease of a mediahost shares one HTTP/2 connection, and that has a
+    /// receive window of its own (1 MiB by default) next to each stream's:
+    /// bytes left unread in one lease count against all of them. A player
+    /// that pauses its download with a full buffer, as every player does,
+    /// would use up the window, and no other lease could so much as open.
     pub fn read_range(
         &self,
         offset: u64,
         len: u64,
     ) -> ReceiverStream<Result<bytes::Bytes, std::io::Error>> {
-        let (out_tx, out_rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(8);
+        let (out_tx, out_rx) = mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(HELD);
         let inner = self.0.clone();
         tokio::spawn(async move {
             let mut chunk_rx = inner.chunk_rx.lock().await;
-            let mut cur = offset;
-            let end = offset + len;
-            let mut consumer_gone = false;
-            'blocks: while cur < end && !consumer_gone {
-                let block = BLOCK.min(end - cur);
-                if inner
-                    .req_tx
-                    .send(Ok(ReadRequest {
-                        offset: cur,
-                        len: block,
-                    }))
-                    .await
-                    .is_err()
-                {
-                    let _ = out_tx
-                        .send(Err(std::io::Error::other("byte channel closed")))
-                        .await;
-                    return;
-                }
-                let mut served: u64 = 0;
-                loop {
-                    match chunk_rx.recv().await {
-                        Some(c) if !c.error.is_empty() => {
-                            let _ = out_tx.send(Err(std::io::Error::other(c.error))).await;
+            let mut next = offset;
+            let mut end = offset + len;
+            // Answered in the order they were asked.
+            let mut coming = VecDeque::with_capacity(AHEAD);
+            while next < end || !coming.is_empty() {
+                let len = BLOCK.min(end - next);
+                tokio::select! {
+                    room = out_tx.reserve_many(len.div_ceil(CHUNK) as usize),
+                        if next < end && coming.len() < AHEAD =>
+                    {
+                        let Ok(mut room) = room else {
+                            // Consumer went away (seek/abort): ask no more,
+                            // and drain what is coming for the next read.
+                            end = next;
+                            continue;
+                        };
+                        let request = ReadRequest { offset: next, len };
+                        if inner.req_tx.send(Ok(request)).await.is_err() {
+                            if let Some(permit) = room.next() {
+                                permit.send(Err(std::io::Error::other("byte channel closed")));
+                            }
                             return;
                         }
-                        Some(c) if c.eof => {
-                            cur += served;
-                            if served < block {
-                                // File ended short of the request.
-                                break 'blocks;
+                        next += len;
+                        coming.push_back(Coming { room, len, served: 0, rest: Vec::new() });
+                    }
+                    chunk = chunk_rx.recv(), if !coming.is_empty() => {
+                        let Some(block) = coming.front_mut() else { continue };
+                        match chunk {
+                            Some(c) if !c.error.is_empty() => {
+                                block.fail(c.error);
+                                return;
                             }
-                            break;
-                        }
-                        Some(c) => {
-                            served += c.data.len() as u64;
-                            if !consumer_gone
-                                && out_tx.send(Ok(bytes::Bytes::from(c.data))).await.is_err()
-                            {
-                                // Consumer went away (seek/abort): finish
-                                // draining this block, then stop requesting.
-                                consumer_gone = true;
+                            Some(c) if c.eof => {
+                                let short = block.finish();
+                                coming.pop_front();
+                                if short {
+                                    // File ended short of the request, so
+                                    // there is nothing in the blocks after.
+                                    end = next;
+                                }
                             }
-                        }
-                        None => {
-                            let _ = out_tx
-                                .send(Err(std::io::Error::other("mediahost closed byte channel")))
-                                .await;
-                            return;
+                            Some(c) => block.take(c.data),
+                            None => {
+                                block.fail("mediahost closed byte channel".into());
+                                return;
+                            }
                         }
                     }
                 }
@@ -326,8 +383,12 @@ impl Leases {
         }
         match tokio::time::timeout(Duration::from_secs(10), rx).await {
             Ok(Ok(lease)) => Ok(lease),
+            // The file may be fine and the machine busy, so this is about the
+            // moment and not the item: a player told otherwise gives up on it.
             Ok(Err(_)) | Err(_) => {
-                bail!("mediahost did not open the byte channel in time");
+                tracing::warn!("mediahost did not open the byte channel in time");
+                Err(anyhow::Error::new(crate::bytes::SourceOffline)
+                    .context("mediahost did not open the byte channel in time"))
             }
         }
     }
@@ -345,18 +406,246 @@ impl Leases {
         waiter.send(lease).ok()?;
         Some((ReceiverStream::new(req_rx), chunk_tx))
     }
+
+    /// Serve one ByteChannel: its first chunk names the lease it is for.
+    pub async fn accept(
+        &self,
+        mut inbound: tonic::Streaming<ByteChunk>,
+    ) -> Result<ReceiverStream<Result<ReadRequest, tonic::Status>>, tonic::Status> {
+        let first = inbound
+            .message()
+            .await?
+            .ok_or_else(|| tonic::Status::invalid_argument("empty byte channel"))?;
+        let (req_stream, chunk_tx) = self
+            .fulfill(&first.lease_token)
+            .ok_or_else(|| tonic::Status::not_found("unknown or expired lease token"))?;
+        tokio::spawn(async move {
+            while let Ok(Some(chunk)) = inbound.message().await {
+                if chunk_tx.send(chunk).await.is_err() {
+                    break; // lease dropped
+                }
+            }
+        });
+        Ok(req_stream)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio_stream::StreamExt;
 
     struct CountedOperation(Arc<AtomicUsize>);
 
     impl Drop for CountedOperation {
         fn drop(&mut self) {
             self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// The hub's end of the link, as far as bytes go.
+    struct Bytes(Arc<Leases>);
+
+    #[tonic::async_trait]
+    impl kahawai_proto::v1::mediahost_link_server::MediahostLink for Bytes {
+        type LinkStream = ReceiverStream<Result<kahawai_proto::v1::HubToHost, tonic::Status>>;
+        type ByteChannelStream = ReceiverStream<Result<ReadRequest, tonic::Status>>;
+
+        async fn link(
+            &self,
+            _: tonic::Request<tonic::Streaming<kahawai_proto::v1::HostToHub>>,
+        ) -> Result<tonic::Response<Self::LinkStream>, tonic::Status> {
+            Err(tonic::Status::unimplemented("bytes only"))
+        }
+
+        async fn byte_channel(
+            &self,
+            request: tonic::Request<tonic::Streaming<ByteChunk>>,
+        ) -> Result<tonic::Response<Self::ByteChannelStream>, tonic::Status> {
+            let requests = self.0.accept(request.into_inner()).await?;
+            Ok(tonic::Response::new(requests))
+        }
+    }
+
+    /// A music player on an album holds two streams it is not reading: the
+    /// track that is playing, buffered far enough, and the start of the next.
+    #[tokio::test]
+    async fn paused_readers_leave_the_link_to_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.flac");
+        const LEN: u64 = 32 * 1024 * 1024;
+        std::fs::File::create(&path).unwrap().set_len(LEN).unwrap();
+
+        let leases = Arc::new(Leases::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hub = format!("http://{}", listener.local_addr().unwrap());
+        let service = kahawai_proto::v1::mediahost_link_server::MediahostLinkServer::new(Bytes(
+            leases.clone(),
+        ));
+        tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener)),
+        );
+        let link = tonic::transport::Endpoint::from_shared(hub)
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let open = async |token: &'static str| {
+            leases
+                .establish(token, async {
+                    tokio::spawn(kahawai_mediahost::serve::serve_lease(
+                        link.clone(),
+                        token.into(),
+                        Ok(path.clone()),
+                    ));
+                    Ok(())
+                })
+                .await
+                .unwrap()
+        };
+
+        let mut paused = Vec::new();
+        for token in ["playing", "next", "a film"] {
+            let mut stream = open(token).await.read_range(0, LEN);
+            // Into the second block, where a player stops as well as anywhere.
+            for _ in 0..9 {
+                stream.next().await.unwrap().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            paused.push(stream);
+        }
+
+        let read = async {
+            let mut stream = open("somebody else").await.read_range(0, LEN);
+            let mut got = 0;
+            while let Some(chunk) = stream.next().await {
+                got += chunk.unwrap().len() as u64;
+            }
+            got
+        };
+        let got = tokio::time::timeout(Duration::from_secs(8), read)
+            .await
+            .expect("paused readers kept another from its bytes");
+        assert_eq!(got, LEN);
+
+        // And they go on where they were.
+        for mut stream in paused {
+            let mut got = 9 * CHUNK;
+            while let Some(chunk) = stream.next().await {
+                got += chunk.unwrap().len() as u64;
+            }
+            assert_eq!(got, LEN);
+        }
+    }
+
+    /// A host may send a block in more pieces than there are places for.
+    #[tokio::test]
+    async fn short_chunks_arrive_whole_and_in_order() {
+        let leases = Leases::default();
+        let (lease, wires) = tokio::join!(leases.establish("t", async { Ok(()) }), async {
+            leases.fulfill("t").unwrap()
+        });
+        let (mut requests, chunks) = wires;
+        let file: Vec<u8> = (0..BLOCK + 1000).map(|n| (n % 251) as u8).collect();
+        let sent = file.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(request)) = requests.next().await {
+                let start = request.offset as usize;
+                let asked = &sent[start..start + request.len as usize];
+                for (data, eof) in asked
+                    .chunks(50_000)
+                    .map(|d| (d, false))
+                    .chain([(&[][..], true)])
+                {
+                    let chunk = ByteChunk {
+                        data: data.to_vec(),
+                        eof,
+                        ..Default::default()
+                    };
+                    chunks.send(chunk).await.unwrap();
+                }
+            }
+        });
+        let mut got = Vec::new();
+        let mut stream = lease.unwrap().read_range(0, file.len() as u64);
+        while let Some(chunk) = stream.next().await {
+            got.extend_from_slice(&chunk.unwrap());
+        }
+        assert!(got == file);
+    }
+
+    /// The link must not stand idle for a round trip between blocks, an
+    /// abandoned read must leave the lease clean for the next one, and a file
+    /// that ends early ends the read.
+    #[tokio::test]
+    async fn blocks_overlap_and_leave_nothing_behind() {
+        let leases = Leases::default();
+        let (lease, wires) = tokio::join!(leases.establish("t", async { Ok(()) }), async {
+            leases.fulfill("t").unwrap()
+        });
+        let lease = lease.unwrap();
+        let (mut requests, chunks) = wires;
+        let answer = async |request: ReadRequest, size: u64| {
+            let mut at = request.offset;
+            let end = (request.offset + request.len).min(size);
+            while at < end {
+                let data = vec![(at / CHUNK) as u8; CHUNK.min(end - at) as usize];
+                at += data.len() as u64;
+                let chunk = ByteChunk {
+                    data,
+                    ..Default::default()
+                };
+                chunks.send(chunk).await.unwrap();
+            }
+            let eof = ByteChunk {
+                eof: true,
+                ..Default::default()
+            };
+            chunks.send(eof).await.unwrap();
+        };
+        let soon = Duration::from_secs(5);
+
+        // Two are asked for before the first is answered, and no third, for
+        // which there is no room.
+        let abandoned = lease.read_range(0, 10 * BLOCK);
+        let first = tokio::time::timeout(soon, requests.next()).await;
+        let first = first.unwrap().unwrap().unwrap();
+        let second = tokio::time::timeout(soon, requests.next()).await;
+        let second = second.expect("one block at a time").unwrap().unwrap();
+        assert_eq!((first.offset, second.offset), (0, BLOCK));
+        answer(first, u64::MAX).await;
+        let third = tokio::time::timeout(Duration::from_millis(100), requests.next()).await;
+        assert!(third.is_err(), "asked for more than there is room for");
+        drop(abandoned);
+
+        // The next read of the lease gets its own bytes, and stops where the
+        // file does: half a block in, with another block already asked for.
+        let size = 21 * BLOCK + BLOCK / 2;
+        let next = lease.read_range(20 * BLOCK, 10 * BLOCK);
+        let serve = async {
+            answer(second, u64::MAX).await;
+            while let Some(Ok(request)) = requests.next().await {
+                assert!(request.offset >= 20 * BLOCK, "asked on after the abort");
+                answer(request, size).await;
+            }
+        };
+        let read = async {
+            let mut next = next;
+            let mut at = 20 * BLOCK;
+            while let Some(chunk) = next.next().await {
+                let chunk = chunk.unwrap();
+                assert_eq!(chunk[0], (at / CHUNK) as u8);
+                at += chunk.len() as u64;
+            }
+            at
+        };
+        let read = tokio::time::timeout(soon, read);
+        tokio::select! {
+            at = read => assert_eq!(at.expect("the read never ended"), size),
+            () = serve => panic!("the lease closed"),
         }
     }
 
@@ -404,6 +693,20 @@ mod tests {
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_host_that_does_not_open_is_a_matter_of_the_moment() {
+        let leases = Leases::default();
+        let given_up = async {
+            leases.pending.lock().unwrap().clear();
+            Ok(())
+        };
+        let refused = match leases.establish("late", given_up).await {
+            Ok(_) => panic!("opened without a byte channel"),
+            Err(error) => error,
+        };
+        assert!(refused.is::<crate::bytes::SourceOffline>(), "{refused:#}");
+    }
 
     #[tokio::test]
     async fn cancelled_open_releases_token_during_announce_and_channel_wait() {

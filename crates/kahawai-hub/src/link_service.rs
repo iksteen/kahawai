@@ -401,25 +401,12 @@ impl MediahostLink for MediahostLinkService {
         if peer.module_type != "mediahost" {
             return Err(Status::permission_denied("not a mediahost certificate"));
         }
-        let mut inbound = request.into_inner();
-        let first = inbound
-            .message()
-            .await?
-            .ok_or_else(|| Status::invalid_argument("empty byte channel"))?;
-        let (req_stream, chunk_tx) = self
+        let req_stream = self
             .sessions
             .bytes
             .leases
-            .fulfill(&first.lease_token)
-            .ok_or_else(|| Status::not_found("unknown or expired lease token"))?;
-
-        tokio::spawn(async move {
-            while let Ok(Some(chunk)) = inbound.message().await {
-                if chunk_tx.send(chunk).await.is_err() {
-                    break; // lease dropped
-                }
-            }
-        });
+            .accept(request.into_inner())
+            .await?;
         Ok(Response::new(req_stream))
     }
 }

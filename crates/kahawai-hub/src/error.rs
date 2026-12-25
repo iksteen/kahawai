@@ -201,7 +201,7 @@ pub enum ErrorCode {
     /// The on-disk development web bundle is between Vite's remove and
     /// replace steps. The same asset request is expected to work shortly.
     WebUnavailable,
-    /// The bytes live on a mediahost that is not connected right now. Nothing
+    /// The bytes live on a mediahost that is not answering right now. Nothing
     /// is wrong with the item or the request — stand by and ask again.
     SourceOffline,
     /// This account already holds as many playback sessions as it may
