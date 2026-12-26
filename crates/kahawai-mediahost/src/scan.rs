@@ -186,6 +186,7 @@ pub(crate) async fn scan_local_collection(
             let changed_files = changed_files.clone();
             let batch_root_token = root_token.clone();
             let verdicts = scan_blocking(&permit, move |permit| {
+                let folders = Folders::default();
                 batch
                     .into_iter()
                     .map(|(root_local, path)| {
@@ -197,6 +198,7 @@ pub(crate) async fn scan_local_collection(
                             .into_owned();
                         let old = known.get(&(batch_root_token.clone(), rel.clone()));
                         let action = classify_file(
+                            &folders,
                             &root_local,
                             &path,
                             old,
@@ -328,6 +330,7 @@ enum ScanAction {
 }
 
 fn classify_file(
+    folders: &Folders,
     root: &Path,
     path: &Path,
     old: Option<&crate::catalog::KnownFile>,
@@ -363,7 +366,7 @@ fn classify_file(
         return probe;
     };
     let previous = info.clone();
-    refresh_sidecars(root, path, &mut info);
+    refresh_sidecars(folders, root, path, &mut info);
     if info == previous {
         return ScanAction::Unchanged;
     }
@@ -530,6 +533,7 @@ pub(crate) async fn scan_collection(
             let compare2 = compare_sidecars;
             let verdicts: Vec<((std::path::PathBuf, std::path::PathBuf), String, bool)> =
                 scan_blocking(&permit, move |permit| {
+                    let folders = Folders::default();
                     stat_batch
                         .into_iter()
                         .map(|(root_local, path)| {
@@ -563,7 +567,8 @@ pub(crate) async fn scan_collection(
                                         // stats per file, and only where the hub asked.
                                         stat_matches
                                             && (!compare2
-                                                || &sidecar_sig(&root_local, &path) == sidecars)
+                                                || &sidecar_sig(&folders, &root_local, &path)
+                                                    == sidecars)
                                     },
                                 );
                             Ok(((root_local, path), rel, unchanged))
@@ -743,7 +748,7 @@ fn inspect(root: &Path, path: &Path) -> Result<Inspected> {
         .unwrap_or(0);
     let (head_xxh3, tail_xxh3, oshash) = identity_hashes(path, size)?;
     let mut info = kahawai_media::discover(path, DISCOVER_TIMEOUT)?;
-    refresh_sidecars(root, path, &mut info);
+    refresh_sidecars(&Folders::default(), root, path, &mut info);
     // The longest keyframe gap, from the container index — kilobytes of
     // reads, and the only honest bound on a copy session's segment
     // length (and so on EXT-X-TARGETDURATION). Failure is not fatal:
@@ -843,19 +848,81 @@ fn apply_declared_subtitles(
     }
 }
 
+/// The image and subtitle files of each directory looked at so far, so that
+/// sidecar matching reads a directory once however many media files share it.
+///
+/// Every media file is matched against its directory's names on every scan. A
+/// library kept as one flat folder makes that quadratic, which is harmless as
+/// a comparison of names in memory and was not as system calls: 949 movies in
+/// a 1,270-entry folder took over three minutes an hour to find unchanged.
+///
+/// A listing is a snapshot. Keep one of these for a batch, never for longer:
+/// a sidecar that appears after it was read is found by the next scan.
+#[derive(Default)]
+struct Folders(
+    std::cell::RefCell<std::collections::HashMap<PathBuf, Option<std::rc::Rc<FolderListing>>>>,
+);
+
+/// Files by extension alone: whether an entry is a regular file costs a
+/// system call, so it is asked only of an entry whose name already matched.
+struct FolderListing {
+    /// Sorted, so the first match does not depend on directory order.
+    images: Vec<PathBuf>,
+    subtitles: Vec<PathBuf>,
+}
+
+impl Folders {
+    /// `None` when the directory cannot be read.
+    fn list(&self, dir: &Path) -> Option<std::rc::Rc<FolderListing>> {
+        if let Some(known) = self.0.borrow().get(dir) {
+            return known.clone();
+        }
+        let listing = std::fs::read_dir(dir).ok().map(|entries| {
+            let (mut images, mut subtitles) = (Vec::new(), Vec::new());
+            for path in entries.flatten().map(|entry| entry.path()) {
+                let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
+                    continue;
+                };
+                if IMAGE_EXTS
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(ext))
+                {
+                    images.push(path);
+                } else if SUBTITLE_EXTS
+                    .iter()
+                    .any(|(known, _)| known.eq_ignore_ascii_case(ext))
+                {
+                    subtitles.push(path);
+                }
+            }
+            images.sort();
+            std::rc::Rc::new(FolderListing { images, subtitles })
+        });
+        self.0
+            .borrow_mut()
+            .insert(dir.to_path_buf(), listing.clone());
+        listing
+    }
+}
+
 /// Refresh only facts about companion files. No media content reads or
 /// discovery. Include sub-second timestamps and sizes so in-place edits are
 /// visible on ordinary sweeps too, even if a watcher event was missed.
-fn refresh_sidecars(root: &Path, path: &Path, info: &mut kahawai_core::media::MediaInfo) {
-    info.external_subtitles = find_sidecars(root, path);
-    info.artwork = find_artwork(root, path);
-    info.artwork_images = find_title_images(root, path);
+fn refresh_sidecars(
+    folders: &Folders,
+    root: &Path,
+    path: &Path,
+    info: &mut kahawai_core::media::MediaInfo,
+) {
+    info.external_subtitles = find_sidecars(folders, root, path);
+    info.artwork = find_artwork(folders, root, path);
+    info.artwork_images = find_title_images(folders, root, path);
     info.season_artwork = path
         .strip_prefix(root)
         .ok()
         .and_then(|p| p.to_str())
         .and_then(kahawai_core::names::parse_episode)
-        .map(|_| find_season_artwork(root, path));
+        .map(|_| find_season_artwork(folders, root, path));
     info.nfo = find_nfo(root, path);
     let mut paths: Vec<String> = info
         .external_subtitles
@@ -911,15 +978,15 @@ fn refresh_sidecars(root: &Path, path: &Path, info: &mut kahawai_core::media::Me
 /// The sidecars visible beside `media` right now, in the hub's spelling
 /// (`kahawai_hub::registry::sidecar_sig`). The two must agree verbatim:
 /// this is compared as a string, not parsed.
-fn sidecar_sig(root: &Path, media: &Path) -> String {
+fn sidecar_sig(folders: &Folders, root: &Path, media: &Path) -> String {
     let nfo = find_nfo(root, media).unwrap_or_default();
-    let art = find_artwork(root, media).unwrap_or_default();
-    let seasons = find_season_artwork(root, media);
-    let images = find_title_images(root, media);
+    let art = find_artwork(folders, root, media).unwrap_or_default();
+    let seasons = find_season_artwork(folders, root, media);
+    let images = find_title_images(folders, root, media);
     // Subtitle sidecars too (.srt/.ass/.vtt, .idx pairs): a pair
     // appearing next to an UNCHANGED movie must bust the identity
     // fast-path, or it stays invisible until the movie changes.
-    let mut subs: Vec<String> = find_sidecars(root, media)
+    let mut subs: Vec<String> = find_sidecars(folders, root, media)
         .into_iter()
         .map(|s| s.path_rel)
         .collect();
@@ -974,24 +1041,18 @@ fn season_dir(dir: &Path) -> Option<u32> {
     }
     number.parse().ok()
 }
-fn image_in(root: &Path, dir: &Path, names: &[String]) -> Option<String> {
-    let mut paths: Vec<_> = std::fs::read_dir(dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .collect();
-    paths.sort();
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp"];
+
+fn image_in(folders: &Folders, root: &Path, dir: &Path, names: &[String]) -> Option<String> {
+    let listing = folders.list(dir)?;
+    let has = |part: Option<&std::ffi::OsStr>, wanted: &str| {
+        part.and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
+    };
     for name in names {
-        for ext in ["jpg", "jpeg", "png", "webp"] {
-            for p in &paths {
-                if p.is_file()
-                    && p.file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(name))
-                    && p.extension()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|s| s.eq_ignore_ascii_case(ext))
-                {
+        for ext in IMAGE_EXTS {
+            for p in &listing.images {
+                if has(p.file_stem(), name) && has(p.extension(), ext) && p.is_file() {
                     return p
                         .strip_prefix(root)
                         .ok()
@@ -1015,7 +1076,11 @@ fn title_artwork_dir<'a>(root: &Path, media: &'a Path) -> Option<&'a Path> {
     Some(dir)
 }
 
-fn find_title_images(root: &Path, media: &Path) -> std::collections::BTreeMap<String, String> {
+fn find_title_images(
+    folders: &Folders,
+    root: &Path,
+    media: &Path,
+) -> std::collections::BTreeMap<String, String> {
     let Some(dir) = title_artwork_dir(root, media) else {
         return Default::default();
     };
@@ -1027,6 +1092,7 @@ fn find_title_images(root: &Path, media: &Path) -> std::collections::BTreeMap<St
     .into_iter()
     .filter_map(|(kind, names)| {
         image_in(
+            folders,
             root,
             dir,
             &names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
@@ -1036,9 +1102,10 @@ fn find_title_images(root: &Path, media: &Path) -> std::collections::BTreeMap<St
     .collect()
 }
 
-fn find_artwork(root: &Path, media: &Path) -> Option<String> {
+fn find_artwork(folders: &Folders, root: &Path, media: &Path) -> Option<String> {
     let dir = title_artwork_dir(root, media)?;
     image_in(
+        folders,
         root,
         dir,
         &[
@@ -1049,7 +1116,11 @@ fn find_artwork(root: &Path, media: &Path) -> Option<String> {
         ],
     )
 }
-fn find_season_artwork(root: &Path, media: &Path) -> Vec<kahawai_core::media::LocalSeasonArtwork> {
+fn find_season_artwork(
+    folders: &Folders,
+    root: &Path,
+    media: &Path,
+) -> Vec<kahawai_core::media::LocalSeasonArtwork> {
     let Some(rel) = media.strip_prefix(root).ok().and_then(|p| p.to_str()) else {
         return vec![];
     };
@@ -1077,10 +1148,11 @@ fn find_season_artwork(root: &Path, media: &Path) -> Vec<kahawai_core::media::Lo
             format!("season{number}-poster"),
         ]
     };
-    let image = image_in(root, show, &names).or_else(|| {
+    let image = image_in(folders, root, show, &names).or_else(|| {
         in_season
             .then(|| {
                 image_in(
+                    folders,
                     root,
                     dir,
                     &[
@@ -1138,17 +1210,20 @@ const SUBTITLE_EXTS: &[(&str, &str)] = &[
 /// Sidecar subtitles (MH-4): files in the media file's directory named
 /// `<stem>.<ext>` or `<stem>.<tokens>.<ext>`; the first token after the
 /// stem is recorded verbatim as the language ("Movie.en.srt" → "en").
-fn find_sidecars(root: &Path, media: &Path) -> Vec<kahawai_core::media::SidecarSubtitle> {
+fn find_sidecars(
+    folders: &Folders,
+    root: &Path,
+    media: &Path,
+) -> Vec<kahawai_core::media::SidecarSubtitle> {
     let mut out = Vec::new();
     let (Some(stem), Some(dir)) = (media.file_stem().and_then(|s| s.to_str()), media.parent())
     else {
         return out;
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Some(listing) = folders.list(dir) else {
         return out;
     };
-    for entry in entries.flatten() {
-        let p = entry.path();
+    for p in &listing.subtitles {
         let (Some(name), Some(ext)) = (
             p.file_name().and_then(|n| n.to_str()),
             p.extension().and_then(|x| x.to_str()),
@@ -1192,7 +1267,7 @@ fn find_sidecars(root: &Path, media: &Path) -> Vec<kahawai_core::media::SidecarS
         out.push(kahawai_core::media::SidecarSubtitle {
             path_rel: p
                 .strip_prefix(root)
-                .unwrap_or(&p)
+                .unwrap_or(p)
                 .to_string_lossy()
                 .into_owned(),
             format: format.to_string(),
@@ -1274,17 +1349,17 @@ mod tests {
         std::fs::write(root.path().join("Show/banner.jpg"), b"banner").unwrap();
         std::fs::write(root.path().join("Show/fanart.webp"), b"background").unwrap();
         let mut info = kahawai_core::media::MediaInfo::default();
-        refresh_sidecars(root.path(), &media, &mut info);
+        refresh_sidecars(&Folders::default(), root.path(), &media, &mut info);
         assert_eq!(info.artwork_images["logo"], "Show/ClearLogo.PNG");
         assert_eq!(info.artwork_images["banner"], "Show/banner.jpg");
         assert_eq!(info.artwork_images["backdrop"], "Show/fanart.webp");
-        assert!(sidecar_sig(root.path(), &media).contains("|images:"));
+        assert!(sidecar_sig(&Folders::default(), root.path(), &media).contains("|images:"));
         let revision = info.sidecar_revision.clone();
         std::fs::write(&logo, b"replacement logo").unwrap();
-        refresh_sidecars(root.path(), &media, &mut info);
+        refresh_sidecars(&Folders::default(), root.path(), &media, &mut info);
         assert_ne!(revision, info.sidecar_revision);
         std::fs::remove_file(&logo).unwrap();
-        refresh_sidecars(root.path(), &media, &mut info);
+        refresh_sidecars(&Folders::default(), root.path(), &media, &mut info);
         assert!(!info.artwork_images.contains_key("logo"));
     }
 
@@ -1349,7 +1424,7 @@ mod tests {
             duration_ms: Some(1234),
             ..Default::default()
         };
-        refresh_sidecars(root, &path, &mut info);
+        refresh_sidecars(&Folders::default(), root, &path, &mut info);
         let file = FileRecord {
             source: Some(kahawai_proto::v1::SourcePath {
                 root_token: kahawai_core::media::root_token(root),
@@ -1758,24 +1833,52 @@ mod tests {
             reprobe_required: false,
         };
         assert!(matches!(
-            classify_file(root.path(), &path, Some(&old), false, false),
+            classify_file(
+                &Folders::default(),
+                root.path(),
+                &path,
+                Some(&old),
+                false,
+                false
+            ),
             ScanAction::Unchanged
         ));
         old.mtime_unix -= 1;
         assert!(matches!(
-            classify_file(root.path(), &path, Some(&old), false, false),
+            classify_file(
+                &Folders::default(),
+                root.path(),
+                &path,
+                Some(&old),
+                false,
+                false
+            ),
             ScanAction::Probe { .. }
         ));
         old.mtime_unix += 1;
         old.streams_json = "invalid".into();
         assert!(matches!(
-            classify_file(root.path(), &path, Some(&old), false, false),
+            classify_file(
+                &Folders::default(),
+                root.path(),
+                &path,
+                Some(&old),
+                false,
+                false
+            ),
             ScanAction::Probe { .. }
         ));
         old.streams_json = "{}".into();
         std::fs::write(&path, b"changed media bytes").unwrap();
         assert!(matches!(
-            classify_file(root.path(), &path, Some(&old), false, false),
+            classify_file(
+                &Folders::default(),
+                root.path(),
+                &path,
+                Some(&old),
+                false,
+                false
+            ),
             ScanAction::Probe { .. }
         ));
     }
@@ -1792,18 +1895,18 @@ mod tests {
 
         // Nothing beside it: empty on both sides, so an item with no
         // sidecars never looks changed.
-        assert_eq!(sidecar_sig(root, &media), "");
+        assert_eq!(sidecar_sig(&Folders::default(), root, &media), "");
         assert_eq!(kahawai_hub_sig("", "", &[]), "");
 
         std::fs::write(root.join("Solaris (1972).nfo"), b"<movie/>").unwrap();
-        let with_nfo = sidecar_sig(root, &media);
+        let with_nfo = sidecar_sig(&Folders::default(), root, &media);
         assert_eq!(with_nfo, kahawai_hub_sig("Solaris (1972).nfo", "", &[]));
         assert_ne!(with_nfo, "", "a dropped-in .nfo must change the signature");
 
         // Artwork is matched by name (cover/folder/poster/front), not
         // by the media's stem.
         std::fs::write(root.join("cover.jpg"), b"JPEG").unwrap();
-        let both = sidecar_sig(root, &media);
+        let both = sidecar_sig(&Folders::default(), root, &media);
         assert_eq!(
             both,
             kahawai_hub_sig("Solaris (1972).nfo", "cover.jpg", &[])
@@ -1814,7 +1917,7 @@ mod tests {
         // pointing at a .nfo nobody could read.
         std::fs::remove_file(root.join("Solaris (1972).nfo")).unwrap();
         assert_ne!(
-            sidecar_sig(root, &media),
+            sidecar_sig(&Folders::default(), root, &media),
             both,
             "a vanished .nfo must change it"
         );
@@ -1823,7 +1926,7 @@ mod tests {
         // change the signature too — the gap that hid 42 real .idx
         // pairs: the idx counts ONCE however many tracks it carries,
         // and the hub spells it from external_subtitles path_rels.
-        let before = sidecar_sig(root, &media);
+        let before = sidecar_sig(&Folders::default(), root, &media);
         std::fs::write(
             root.join("Solaris (1972).idx"),
             b"id: en, index: 0
@@ -1832,7 +1935,7 @@ id: nl, index: 1
         )
         .unwrap();
         std::fs::write(root.join("Solaris (1972).sub"), b"").unwrap();
-        let with_subs = sidecar_sig(root, &media);
+        let with_subs = sidecar_sig(&Folders::default(), root, &media);
         assert_ne!(with_subs, before, "an .idx pair appearing must change it");
         assert_eq!(
             with_subs,
@@ -1859,24 +1962,30 @@ id: nl, index: 1
         std::fs::write(&media, b"unchanged media").unwrap();
         std::fs::write(root.path().join("Show/poster.jpg"), b"show").unwrap();
         let mut info = kahawai_core::media::MediaInfo::default();
-        refresh_sidecars(root.path(), &media, &mut info);
+        refresh_sidecars(&Folders::default(), root.path(), &media, &mut info);
         assert_eq!(info.artwork.as_deref(), Some("Show/poster.jpg"));
         assert_eq!(info.season_artwork.as_deref(), Some([].as_slice()));
-        let before = sidecar_sig(root.path(), &media);
+        let before = sidecar_sig(&Folders::default(), root.path(), &media);
         std::fs::write(dir.join("Poster.PNG"), b"season").unwrap();
-        refresh_sidecars(root.path(), &media, &mut info);
-        assert_ne!(before, sidecar_sig(root.path(), &media));
+        refresh_sidecars(&Folders::default(), root.path(), &media, &mut info);
+        assert_ne!(
+            before,
+            sidecar_sig(&Folders::default(), root.path(), &media)
+        );
         assert_eq!(info.season_artwork.as_ref().unwrap()[0].season, 2);
         let revision = info.sidecar_revision.clone();
         std::fs::write(dir.join("Poster.PNG"), b"changed season image").unwrap();
-        refresh_sidecars(root.path(), &media, &mut info);
+        refresh_sidecars(&Folders::default(), root.path(), &media, &mut info);
         assert_ne!(revision, info.sidecar_revision);
         std::fs::write(root.path().join("Show/season02-poster.webp"), b"preferred").unwrap();
         assert_eq!(
-            find_season_artwork(root.path(), &media)[0].path,
+            find_season_artwork(&Folders::default(), root.path(), &media)[0].path,
             "Show/season02-poster.webp"
         );
-        assert!(find_season_artwork(root.path(), &dir.join("Show - 12.mkv")).is_empty());
+        assert!(
+            find_season_artwork(&Folders::default(), root.path(), &dir.join("Show - 12.mkv"))
+                .is_empty()
+        );
         assert_eq!(std::fs::read(&media).unwrap(), b"unchanged media");
     }
 
@@ -1992,6 +2101,52 @@ id: nl, index: 1
         );
     }
 
+    /// One flat folder is read once for all the media in it, and sharing the
+    /// listing changes nothing about what each file is matched with.
+    #[test]
+    fn a_shared_folder_is_read_once_with_the_same_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let media: Vec<_> = (0..20)
+            .map(|n| root.join(format!("Film {n}.mkv")))
+            .collect();
+        for path in &media {
+            std::fs::write(path, b"x").unwrap();
+        }
+        std::fs::write(root.join("Film 3.en.srt"), b"x").unwrap();
+        std::fs::write(root.join("Film 3.jpg"), b"x").unwrap();
+        // Preferred by name, but a directory is not a cover.
+        std::fs::create_dir(root.join("cover.jpg")).unwrap();
+        std::fs::write(root.join("Folder.PNG"), b"x").unwrap();
+        std::fs::write(root.join("poster.jpg"), b"x").unwrap();
+        std::fs::write(root.join("fanart.webp"), b"x").unwrap();
+
+        let shared = Folders::default();
+        for path in &media {
+            let (mut together, mut alone) = <(
+                kahawai_core::media::MediaInfo,
+                kahawai_core::media::MediaInfo,
+            )>::default();
+            refresh_sidecars(&shared, root, path, &mut together);
+            refresh_sidecars(&Folders::default(), root, path, &mut alone);
+            assert_eq!(together, alone);
+            assert_eq!(together.artwork.as_deref(), Some("Folder.PNG"));
+            assert_eq!(together.artwork_images["backdrop"], "fanart.webp");
+            assert_eq!(
+                together.external_subtitles.len(),
+                usize::from(path.ends_with("Film 3.mkv"))
+            );
+        }
+        assert_eq!(shared.0.borrow().len(), 1, "one folder, one listing");
+
+        // An answer is as old as its listing, so a new batch sees the change.
+        std::fs::remove_file(root.join("Folder.PNG")).unwrap();
+        assert_eq!(
+            find_artwork(&Folders::default(), root, &media[0]).as_deref(),
+            Some("poster.jpg")
+        );
+    }
+
     #[test]
     fn sidecars_matched_by_stem() {
         let dir = tempfile::tempdir().unwrap();
@@ -2011,7 +2166,7 @@ id: nl, index: 1
         ] {
             std::fs::write(root.join(f), b"x").unwrap();
         }
-        let subs = find_sidecars(root, &root.join("m/Heat (1995).mkv"));
+        let subs = find_sidecars(&Folders::default(), root, &root.join("m/Heat (1995).mkv"));
         let got: Vec<(&str, &str, Option<&str>, bool, bool)> = subs
             .iter()
             .map(|s| {
