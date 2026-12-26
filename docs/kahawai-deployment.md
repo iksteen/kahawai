@@ -43,10 +43,14 @@ checkouts outside the usual workspace layout.
 Update `_tag` / `_commit` in `arch/kahawai/PKGBUILD` and `_kahawai` in
 `arch/kahawai-gstreamer/PKGBUILD`, using the release's source asset and release
 notes, rather than the unstamped tag commit. Reset Kahawai's `pkgrel` for a new
-version; increment GStreamer's `pkgrel` when its Kahawai source changes without
-a GStreamer version change. Regenerate `.SRCINFO` with `makepkg --printsrcinfo`
-and run `makepkg` in each package checkout before publishing. The metadata check
-does not replace package builds, patch reproducers or platform-specific tests.
+version. `_kahawai` always follows the release, so that a new install needs one
+Kahawai archive for both packages, but increment GStreamer's `pkgrel` only when
+`patches/` or the `scripts/kahawai-gst-*` it runs changed since the last one:
+raising it makes every user rebuild GStreamer. Regenerate `.SRCINFO` with
+`makepkg --printsrcinfo` and run `makepkg` in each package checkout before
+publishing; without a `pkgrel` change, `makepkg --nobuild` is enough for
+GStreamer. The metadata check does not replace package builds, patch reproducers
+or platform-specific tests.
 
 Homebrew's Kahawai formula follows `master`; its patched GStreamer recipe and
 Docker must use matching upstream core and Rust plugin releases. Keep the
