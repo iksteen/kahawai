@@ -7,7 +7,8 @@
 #   -u            mark UNwatched instead
 #   -l library-id catalogue library containing the items
 #   password "-"  prompt for it instead of passing on the command line
-#   item-id       stable mediadb movie/episode/track IDs
+#   item-id       stable mediadb movie/series/episode/track IDs; a series is
+#                 marked by marking every episode it holds now
 #
 # Either direction clears the resume position. There is no seen counter.
 set -euo pipefail
@@ -21,7 +22,7 @@ while getopts "a:l:uh" opt; do
         a) API="$OPTARG" ;;
         u) PLAYED=false ;;
         l) LIBRARY="$OPTARG" ;;
-        h|*) grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -12; exit 0 ;;
+        h|*) grep '^#' "$0" | sed 's/^# \{0,1\}//' | head -13; exit 0 ;;
     esac
 done
 shift $((OPTIND - 1))

@@ -393,6 +393,10 @@ audio/video byte separation for manual playback testing; see
       tests passed in CI and both strict release-image suites; browser storage
       traps passed in the stamped-source web suite, and the real image auth
       cycle passed on amd64 and arm64. See readiness CI-5 for the named checks.
+      A series is watched when all its episodes are, answered from them on
+      every read: one that arrives later makes it unwatched again. Specials do
+      not count unless there is nothing else
+      (`a_series_is_watched_until_an_episode_arrives`).
       Watch state is writable without playing: `PUT
       /api/v1/items/{id}/watched` marks an item watched or unwatched
       (`kahawai-watched.sh`), for something seen elsewhere or a tick
@@ -1046,9 +1050,9 @@ audio/video byte separation for manual playback testing; see
 
 ## Non-functional (NFR)
 
-- [x] NFR-1 Performance. Browse latency is gated at 50k library items by
-      `scripts/kahawai-mediadb.sh scale`, including deep pages and dense
-      search.
+- [x] NFR-1 Performance. The media database's part of browse latency is held
+      to the target at 50k library items by `scripts/kahawai-mediadb.sh scale`
+      (run by hand), including deep pages, watched series and dense search.
       Start latency and concurrent playback are exercised by
       `scripts/kahawai-latency.sh` against the live fleet.
 - [x] NFR-2 Scale targets. The library model supports 250k files across

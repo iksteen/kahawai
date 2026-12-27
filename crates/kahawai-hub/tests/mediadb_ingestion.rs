@@ -3131,6 +3131,167 @@ async fn nested_season_items_preserve_pagination_watch_and_library_scope() {
     );
 }
 
+#[tokio::test]
+async fn a_series_is_watched_until_an_episode_arrives() {
+    let f = Fixture::new().await;
+    let store = f.registry.catalogue();
+    store.put_mediahost("host", "Fixture").await.unwrap();
+    let mut shows = offer("shows", 1);
+    shows.media_type = "series".into();
+    let (col, _) = store.offer_collection("host", &shows).await.unwrap();
+    let add = async |version, path: &str| {
+        let first = version == 1;
+        store
+            .apply_catalogue("host", &delta("shows", version, path, first, true))
+            .await
+            .unwrap();
+    };
+    add(1, "Show (2000)/Show.S01E01-E02.mkv").await;
+    let library = store
+        .create_library("Shows", MediaType::Series, &[col])
+        .await
+        .unwrap();
+    let show = store.browse(&library, 0, 10).await.unwrap().remove(0).id;
+    let base = format!("/api/v1/catalogue/libraries/{library}/items/{show}");
+    let watched = format!("{base}/watched");
+    let episode = |season: u32, n: u32| format!("child1:{show}:e:{season}:{n}");
+    let mark = async |body: Value| {
+        let (status, answer) = f.request("PUT", &watched, body, Some(&f.token)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer["updated"].as_array().unwrap().clone()
+    };
+    // The list and the series' own page answer alike.
+    let seen = async |token: &str| {
+        let search = "/api/v1/catalogue/search?kinds=items";
+        let list = f.request("GET", search, Value::Null, Some(token)).await.1;
+        let page = f.request("GET", &base, Value::Null, Some(token)).await.1;
+        let listed = &list["libraries"][0]["items"]["items"][0];
+        assert_eq!(listed["id"], show, "{list}");
+        assert_eq!(listed["played"], page["played"], "{page}");
+        assert_eq!(page["resume_position_ms"], Value::Null);
+        page["played"].as_bool().unwrap()
+    };
+    assert!(!seen(&f.token).await);
+    mark(json!({"items":[episode(1, 1)],"played":true})).await;
+    assert!(!seen(&f.token).await, "one episode of two");
+    mark(json!({"items":[episode(1, 2)],"played":true})).await;
+    assert!(seen(&f.token).await);
+    // Its episodes keep answering for themselves.
+    mark(json!({"items":[episode(1, 1)],"played":false})).await;
+    for (n, played) in [(1, false), (2, true)] {
+        let id = episode(1, n);
+        let path = format!("/api/v1/catalogue/libraries/{library}/items/{id}");
+        let page = f.request("GET", &path, Value::Null, Some(&f.token)).await.1;
+        assert_eq!(page["played"], played, "{page}");
+    }
+    assert!(!seen(&f.token).await);
+
+    add(2, "Show (2000)/Show.S00E01.mkv").await;
+    mark(json!({"season":"1","played":true})).await;
+    assert!(seen(&f.token).await, "a special is not waited for");
+    let third = "Show (2000)/Show.S01E03.mkv";
+    add(3, third).await;
+    assert!(!seen(&f.token).await, "an episode arrived");
+    let mut gone = delta("shows", 4, third, false, true);
+    gone.records[0].deleted = true;
+    gone.records[0].payload.clear();
+    store.apply_catalogue("host", &gone).await.unwrap();
+    assert!(seen(&f.token).await, "one that left is not waited for");
+    add(5, third).await;
+    assert!(!seen(&f.token).await, "it came back");
+
+    // Marking the series marks what it holds now, not whatever comes later.
+    let updated = mark(json!({"played":true})).await;
+    let ids: Vec<_> = updated.iter().map(|u| u["item_id"].clone()).collect();
+    let every = [episode(0, 1), episode(1, 1), episode(1, 2), episode(1, 3)];
+    assert_eq!(ids[0], json!(show), "the item asked about comes first");
+    assert_eq!(ids[1..], every.map(Value::from));
+    assert!(seen(&f.token).await);
+    let own: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM catalogue_watch_state WHERE item_id=?")
+        .bind(&show)
+        .fetch_one(f.registry.db())
+        .await
+        .unwrap();
+    assert_eq!(own, 0, "a series has no mark of its own");
+
+    // Somebody else's episodes say nothing about yours, either way.
+    let hash = kahawai_hub::auth::hash_password("test-password").unwrap();
+    sqlx::query("INSERT INTO users(id,username,password_hash,is_admin,all_libraries) VALUES('viewer','viewer',?,0,1)").bind(hash).execute(f.registry.db()).await.unwrap();
+    let auth = Auth::new(f.registry.db().clone(), f.dir.path())
+        .await
+        .unwrap();
+    let viewer = auth
+        .login("viewer", "test-password")
+        .await
+        .unwrap()
+        .access_token;
+    assert!(!seen(&viewer).await, "watched by the admin only");
+    let all = json!({"played":true});
+    let (status, _) = f.request("PUT", &watched, all, Some(&viewer)).await;
+    assert_eq!(status, StatusCode::OK);
+    mark(json!({"items":[episode(1, 1)],"played":false})).await;
+    assert!(seen(&viewer).await);
+    assert!(!seen(&f.token).await);
+    mark(json!({"items":[episode(1, 1)],"played":true})).await;
+    sqlx::query("DELETE FROM users WHERE id='viewer'")
+        .execute(f.registry.db())
+        .await
+        .unwrap();
+
+    add(6, "Show (2000)/Show.S02E01.mkv").await;
+    assert!(!seen(&f.token).await);
+    mark(json!({"items":[episode(2, 1)],"played":true})).await;
+    assert!(seen(&f.token).await);
+    mark(json!({"played":false})).await;
+    assert!(!seen(&f.token).await);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM catalogue_watch_state WHERE played=1")
+        .fetch_one(f.registry.db())
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+/// One mark is one bounded transaction. A series longer than that is refused
+/// whole, and still goes season by season.
+#[tokio::test]
+async fn a_series_too_long_for_one_mark_is_refused_whole() {
+    let f = Fixture::new().await;
+    let store = f.registry.catalogue();
+    store.put_mediahost("host", "Fixture").await.unwrap();
+    let mut shows = offer("shows", 1);
+    shows.media_type = "series".into();
+    let (col, _) = store.offer_collection("host", &shows).await.unwrap();
+    let mut every = delta("shows", 1, "", true, true);
+    let limit = kahawai_hub::watch::MAX_BATCH_ITEMS;
+    every.records = (0..=limit)
+        .flat_map(|n| {
+            let path = format!("Show (2000)/Show.S{:02}E{:02}.mkv", n / 50 + 1, n % 50 + 1);
+            delta("shows", 1, &path, true, true).records
+        })
+        .collect();
+    store.apply_catalogue("host", &every).await.unwrap();
+    let library = store
+        .create_library("Shows", MediaType::Series, &[col])
+        .await
+        .unwrap();
+    let show = store.browse(&library, 0, 10).await.unwrap().remove(0).id;
+    let watched = format!("/api/v1/catalogue/libraries/{library}/items/{show}/watched");
+    let marked = async || -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM catalogue_watch_state WHERE played=1")
+            .fetch_one(f.registry.db())
+            .await
+            .unwrap()
+    };
+    let all = json!({"played":true});
+    let (status, body) = f.request("PUT", &watched, all, Some(&f.token)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(marked().await, 0);
+    let season = json!({"season":"1","played":true});
+    let (status, body) = f.request("PUT", &watched, season, Some(&f.token)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(marked().await, 50);
+}
+
 /// A music library ("Music", one song) and a film library ("Films"), both with
 /// something matching "light".
 async fn search_fixture(f: &Fixture) -> (String, String) {

@@ -7,16 +7,20 @@
 //! Played is a boolean, never a count. Manual marks clear resume position; progress
 //! updates it, and a nonzero report decides completion at 90%. Zero reports do not
 //! change played/recency. Tracks retain completion, but no resume offset.
+//! A series has no mark of its own: [`of_items`] works out whether it is watched
+//! from its episodes each time it is read, because storing the answer would mean
+//! correcting it on every import, deletion and renumbering, in another database.
 //! `updated_ms` is when the row was last decided, in the milliseconds listening
 //! is reported in: a coarser clock cannot say which of two things came last.
 /// Existing atomic watch-operation bound, also used when capturing combined coverage.
 pub const MAX_BATCH_ITEMS: usize = 2000;
 
 use crate::music::now_ms;
+use kahawai_mediadb::{ChildId, ChildPosition, LibraryItem, LibraryItemKind, Store};
 use kahawai_sqlite::Database;
 use serde::Serialize;
 use sqlx::Row;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use utoipa::ToSchema;
 
 #[derive(Clone, Default, Serialize, ToSchema)]
@@ -47,6 +51,54 @@ pub async fn read(
             )
         })
         .collect())
+}
+/// The state of a page of library items. A film's or album's is the row stored
+/// for it. A series is played when all its episodes are (see
+/// [`Store::finished_series`]), and never has a position to resume at.
+///
+/// Browsing waits for this (NFR-1), so the episodes looked up are only those of
+/// series this user has finished at least one episode of.
+pub async fn of_items(
+    db: &Database,
+    catalogue: &Store,
+    user: &str,
+    library: &str,
+    items: &[LibraryItem],
+) -> anyhow::Result<BTreeMap<String, WatchState>> {
+    let (series, rest): (Vec<_>, Vec<_>) = items
+        .iter()
+        .partition(|i| i.kind == LibraryItemKind::Series);
+    let ids = |items: Vec<&LibraryItem>| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+    let mut states = if rest.is_empty() {
+        BTreeMap::new()
+    } else {
+        read(db, user, &ids(rest)).await?
+    };
+    if !series.is_empty() {
+        // One row per series here too; see finished_series.
+        let rows = sqlx::query_as::<_, (String, String)>("SELECT parent_id,json_group_array(item_id) FROM catalogue_watch_state WHERE user_id=? AND played=1 AND parent_id IN (SELECT value FROM json_each(?)) GROUP BY parent_id")
+            .bind(user).bind(serde_json::to_string(&ids(series))?).fetch_all(db).await?;
+        let mut played = BTreeMap::new();
+        for (parent, children) in rows {
+            let positions: BTreeSet<_> = serde_json::from_str::<Vec<&str>>(&children)?
+                .into_iter()
+                .filter_map(|id| ChildId::parse(id).ok())
+                .filter_map(|id| match id.position {
+                    ChildPosition::Episode { season, episode } => Some((season, episode)),
+                    _ => None,
+                })
+                .collect();
+            played.insert(parent, positions);
+        }
+        for id in catalogue.finished_series(library, &played).await? {
+            let state = WatchState {
+                played: true,
+                ..Default::default()
+            };
+            states.insert(id, state);
+        }
+    }
+    Ok(states)
 }
 pub async fn mark(
     db: impl sqlx::SqliteExecutor<'_>,

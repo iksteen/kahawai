@@ -10,7 +10,7 @@ use crate::*;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use sqlx::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -689,6 +689,58 @@ impl Store {
             .collect();
         tx.commit().await?;
         Ok(found)
+    }
+    /// The series, of those asked about, whose every episode is in `played`.
+    ///
+    /// Judged against the copies this library holds now, so an episode that
+    /// arrives makes its series unfinished again and one that leaves is no
+    /// longer waited for. Specials (season 0) are not waited for either, as Up
+    /// next never goes back for them, unless the series holds nothing else.
+    ///
+    /// The caller names only series somebody has watched something of; the rest
+    /// of a page costs nothing here. Each span is looked up in `played` rather
+    /// than expanded, so its length is no cost, and copies may overlap.
+    pub async fn finished_series(
+        &self,
+        library: &str,
+        played: &BTreeMap<String, BTreeSet<(Option<u32>, u32)>>,
+    ) -> Result<BTreeSet<String>> {
+        if played.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        // One row per series rather than one per episode, which is what a page
+        // of long series would otherwise spend most of its time handing over.
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT i.library_item_id,json_group_array(json_array(s.season,s.episode,s.episode_end))
+            FROM collection_items i
+            JOIN library_collections lc ON lc.collection_id=i.collection_id
+            JOIN media_entries e ON e.item_id=i.id
+            JOIN media_entry_episodes s ON s.entry_id=e.id
+            WHERE lc.library_id=? AND i.library_item_id IN (SELECT value FROM json_each(?))
+            GROUP BY i.library_item_id",
+        )
+        .bind(library)
+        .bind(serde_json::to_string(&played.keys().collect::<Vec<_>>())?)
+        .fetch_all(self.db.read_pool())
+        .await?;
+        let mut finished = BTreeSet::new();
+        for (id, spans) in rows {
+            let spans: Vec<(Option<u32>, u32, Option<u32>)> = serde_json::from_str(&spans)?;
+            let only_specials = spans.iter().all(|(season, ..)| *season == Some(0));
+            let played = &played[&id];
+            let done = spans
+                .iter()
+                .filter(|(season, ..)| only_specials || *season != Some(0))
+                .all(|&(season, first, last)| {
+                    let last = last.unwrap_or(first);
+                    let seen = played.range((season, first)..=(season, last)).count();
+                    seen as u64 == u64::from(last) - u64::from(first) + 1
+                });
+            if done {
+                finished.insert(id);
+            }
+        }
+        Ok(finished)
     }
     /// All source-backed episode groups, independent of child pagination. No
     /// provider child catalogue is decoded and no episode interval is expanded.

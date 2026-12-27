@@ -605,3 +605,100 @@ async fn track_search_counts_a_shared_position_once() {
     assert_eq!(remaster.total, 1);
     assert_eq!(remaster.tracks[0].id, hits.tracks[0].id);
 }
+
+type Position = (Option<u32>, u32);
+/// Which of the series `watched` names are finished in `library`.
+async fn finished(s: &Store, library: &str, watched: &[(&str, &[Position])]) -> Vec<String> {
+    let played = watched
+        .iter()
+        .map(|(id, positions)| (id.to_string(), positions.iter().copied().collect()))
+        .collect();
+    let finished = s.finished_series(library, &played).await.unwrap();
+    finished.into_iter().collect()
+}
+#[tokio::test]
+async fn a_series_is_finished_once_every_numbered_episode_it_holds_is_played() {
+    let (_dir, s) = store().await;
+    let one = collection(
+        &s,
+        "one",
+        MediaType::Series,
+        &[
+            "Show (2000)/Show.S01E01-E03.mkv",
+            "Show (2000)/Show.S02E01.mkv",
+            "Show (2000)/Show.S00E01.mkv",
+            "Extras (2001)/Extras.S00E01.mkv",
+            "Extras (2001)/Extras.S00E02.mkv",
+        ],
+    )
+    .await;
+    // Another copy of the first season, cut up differently, and one episode more.
+    let two = collection(
+        &s,
+        "two",
+        MediaType::Series,
+        &[
+            "Show (2000)/Show.S01E02.mkv",
+            "Show (2000)/Show.S01E03-E04.mkv",
+        ],
+    )
+    .await;
+    let small = s
+        .create_library("Small", MediaType::Series, std::slice::from_ref(&one))
+        .await
+        .unwrap();
+    let both = s
+        .create_library("Both", MediaType::Series, &[one, two])
+        .await
+        .unwrap();
+    let items = s.browse(&both, 0, 10).await.unwrap();
+    let id = |title| &items.iter().find(|i| i.title == title).unwrap().id;
+    let (show, extras) = (id("Show").as_str(), id("Extras").as_str());
+
+    let all = [
+        (Some(1), 1),
+        (Some(1), 2),
+        (Some(1), 3),
+        (Some(2), 1),
+        // Not held: a mark outlives the file it was made on.
+        (Some(3), 7),
+    ];
+    assert_eq!(finished(&s, &small, &[(show, &all)]).await, [show]);
+    for missing in 0..4 {
+        let mut some = all.to_vec();
+        some.remove(missing);
+        assert!(finished(&s, &small, &[(show, &some)]).await.is_empty());
+    }
+    // The other copy brings a fourth episode, in the library that has it only.
+    assert!(finished(&s, &both, &[(show, &all)]).await.is_empty());
+    let mut more = all.to_vec();
+    more.push((Some(1), 4));
+    assert_eq!(finished(&s, &both, &[(show, &more)]).await, [show]);
+
+    // Specials are waited for only when there is nothing else, and never count
+    // for the episodes that are.
+    assert!(
+        finished(&s, &both, &[(show, &[(Some(0), 1)])])
+            .await
+            .is_empty()
+    );
+    assert!(
+        finished(&s, &both, &[(extras, &[(Some(0), 1)])])
+            .await
+            .is_empty()
+    );
+    let specials = [(Some(0), 1), (Some(0), 2)];
+    let mut expected = [show, extras];
+    expected.sort();
+    assert_eq!(
+        finished(&s, &both, &[(show, &more), (extras, &specials)]).await,
+        expected
+    );
+    // An absolute number is another position than a seasonal one.
+    assert!(
+        finished(&s, &small, &[(show, &[(None, 1), (None, 2), (None, 3)])])
+            .await
+            .is_empty()
+    );
+    assert!(finished(&s, &both, &[]).await.is_empty());
+}

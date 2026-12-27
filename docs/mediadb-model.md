@@ -242,9 +242,11 @@ current identities, and verifies resurrection without restoring deleted assignme
 `scale` uses an optimized release build and directly seeds a synthetic
 50k-active-title/250k-file fixture with half the titles provider-assigned plus 50k
 archived items. It gates first, middle and last 100-result pages on the browse
-target. Each page is timed nine times and the worst counts, because the readers
-of a pool need not be equally fast. It measures database browsing, not end-to-end HTTP latency or mediahost
-ingestion throughput.
+target, and 200-result pages of watched series with their state: 50k series of
+five episodes, and 250 of two hundred. Each page is timed nine times and the worst
+counts, because the readers of a pool need not be equally fast. It measures mediadb
+browsing. The hub's own part of a request, such as reading a user's watched
+episodes from hub.db, is not in it, nor is mediahost ingestion throughput.
 
 `create` initializes an empty media database; `migrate` opens an existing one and
 applies pending migrations. Both print the verified migration version and leave the
@@ -421,6 +423,16 @@ current page. `PUT /api/v1/catalogue/libraries/{library}/items/{item}/watched`
 takes `{ "played": true }`, optional explicit child `items`, or a native `season`
 (number as a string, or `"absolute"`). A batch validates all IDs before writing
 and is atomic, limited to 2000 items. Manual marks clear resume position.
+
+A series has no mark of its own. It is `played` when every numbered episode its
+copies in that library hold is, worked out on each read, so an episode that
+arrives makes it unwatched again and no import has to correct a stored answer in
+the other database. Specials (season 0) are not waited for unless the series
+holds nothing else. Marking the series itself marks the episodes it holds then,
+specials included; one of more than 2000 episodes is marked by season. A mark an
+older hub stored on the series itself is not read.
+The cost is one indexed read in each database per page, for the series on it with
+a watched episode only.
 `scripts/kahawai-mediadb.sh api watched LIBRARY ITEM [--unwatched] [--season N]`
 provides the same operation from the CLI.
 

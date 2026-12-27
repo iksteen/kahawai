@@ -425,10 +425,12 @@ async fn item_page(
         .browse_page(id, offset, limit, text, sort, artist)
         .await
         .map_err(store_error)?;
-    let mut marks = watch::read(
+    let mut marks = watch::of_items(
         s.registry.db(),
+        s.registry.catalogue(),
         &claims.sub,
-        &rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+        id,
+        &rows,
     )
     .await
     .map_err(internal)?;
@@ -656,10 +658,40 @@ pub struct CatalogueChildren {
 #[derive(Deserialize, ToSchema)]
 pub struct CatalogueWatched {
     played: bool,
-    /// Explicit children, or absent to mark just the addressed item.
+    /// Explicit children, or absent to mark the addressed item. For a series
+    /// that is every episode it holds now; one that arrives later is unwatched.
     items: Option<Vec<String>>,
     /// Mark the whole native season, including children beyond the loaded page.
     season: Option<String>,
+}
+/// Every child in `filter` that a library holds now, up to one mark's bound.
+async fn held_children(
+    s: &AppState,
+    library: &str,
+    parent: &str,
+    filter: &m::ChildFilter,
+) -> Result<Vec<String>, ApiError> {
+    let mut ids = Vec::new();
+    loop {
+        let page = s
+            .registry
+            .catalogue()
+            .library_children(library, parent, ids.len() as u64, 200, filter)
+            .await
+            .map_err(store_error)?;
+        if page.total > WATCHED_BATCH_MAX as u64 {
+            return Err(ApiError::new(
+                ErrorCode::BadRequest,
+                "at most 2000 items per mark",
+            ));
+        }
+        let done =
+            page.children.is_empty() || ids.len() as u64 + page.children.len() as u64 >= page.total;
+        ids.extend(page.children.into_iter().map(|c| c.id));
+        if done {
+            return Ok(ids);
+        }
+    }
 }
 #[utoipa::path(put,path="/api/v1/catalogue/libraries/{id}/items/{item_id}/watched",tag="Catalogue",security(("bearer_auth"=[])),params(("id"=String,Path),("item_id"=String,Path)),request_body=CatalogueWatched,responses((status=200,body=UpdatedResponse),(status=400,body=ApiErrorBody),(status=404,body=ApiErrorBody)))]
 pub(super) async fn catalogue_set_watched(
@@ -669,6 +701,7 @@ pub(super) async fn catalogue_set_watched(
     ApiJson(body): ApiJson<CatalogueWatched>,
 ) -> Result<Json<UpdatedResponse>, ApiError> {
     visible(&s, &claims, &library).await?;
+    let mut series = false;
     let parent = if id.starts_with("child1:") {
         let key = m::ChildId::parse(&id).map_err(|_| hidden("item"))?;
         if s.registry
@@ -682,11 +715,13 @@ pub(super) async fn catalogue_set_watched(
         }
         key.parent
     } else {
-        s.registry
+        let item = s
+            .registry
             .catalogue()
             .library_item(&library, &id)
             .await
             .map_err(store_error)?;
+        series = item.kind == m::LibraryItemKind::Series;
         id.clone()
     };
     let mut ids = if let Some(season) = body.season {
@@ -709,31 +744,15 @@ pub(super) async fn catalogue_set_watched(
             season: Some(season),
             disc: None,
         };
-        let mut ids = Vec::new();
-        loop {
-            let page = s
-                .registry
-                .catalogue()
-                .library_children(&library, &parent, ids.len() as u64, 200, &filter)
-                .await
-                .map_err(store_error)?;
-            if page.total > WATCHED_BATCH_MAX as u64 {
-                return Err(ApiError::new(
-                    ErrorCode::BadRequest,
-                    "at most 2000 items per mark",
-                ));
-            }
-            let done = page.children.is_empty()
-                || ids.len() as u64 + page.children.len() as u64 >= page.total;
-            ids.extend(page.children.into_iter().map(|c| c.id));
-            if done {
-                break;
-            }
-        }
-        ids
+        held_children(&s, &library, &parent, &filter).await?
     } else {
         body.items.unwrap_or_else(|| vec![id.clone()])
     };
+    // A series has no mark of its own, only its episodes have.
+    let whole = series && ids.contains(&id);
+    if whole {
+        ids = held_children(&s, &library, &parent, &Default::default()).await?;
+    }
     ids.sort();
     ids.dedup();
     if ids.is_empty() || ids.len() > WATCHED_BATCH_MAX {
@@ -759,8 +778,10 @@ pub(super) async fn catalogue_set_watched(
         .await
         .map_err(internal)?;
     Ok(Json(UpdatedResponse {
-        updated: ids
+        updated: whole
+            .then_some(id)
             .into_iter()
+            .chain(ids)
             .map(|item_id| WatchUpdate {
                 item_id,
                 position_ms: 0,
@@ -974,12 +995,17 @@ pub(super) async fn item(
     } else {
         vec![]
     };
+    // `row` carries a child's ID under its parent's kind, so an episode asks for
+    // its own row and only a series itself is worked out.
+    let mut states = if child.is_some() {
+        watch::read(s.registry.db(), &claims.sub, std::slice::from_ref(&row.id)).await
+    } else {
+        let rows = std::slice::from_ref(&row);
+        watch::of_items(s.registry.db(), store, &claims.sub, &id, rows).await
+    }
+    .map_err(internal)?;
     let mut item = CatalogueItem::from(row);
-    item.watch = watch::read(s.registry.db(), &claims.sub, std::slice::from_ref(&item.id))
-        .await
-        .map_err(internal)?
-        .remove(&item.id)
-        .unwrap_or_default();
+    item.watch = states.remove(&item.id).unwrap_or_default();
     Ok(Json(CatalogueDetail {
         query: ItemQueryResult {
             subtitle_source: None,

@@ -361,7 +361,99 @@ async fn scale(path: &Path) -> Result<()> {
         );
     }
     s.close().await;
+    watched_series(path).await?;
     track_search(path).await
+}
+
+/// A page of series with whether each is watched, against the same target
+/// (NFR-1), at the largest page the API gives. The state is worked out from the
+/// episodes on the page, so what matters is how many those are and not how many
+/// the library holds: 50k series of five, and as the adversarial case 50k
+/// episodes in 250 series of two hundred, where one page reads most of the
+/// library. Everything is watched, because a series nobody started costs nothing.
+/// The IDs are shaped like the real ones, for a hub to serve this database too.
+async fn watched_series(path: &Path) -> Result<()> {
+    let mut c = sqlx::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(path)
+            .foreign_keys(true),
+    )
+    .await?;
+    let shapes = [("wide", 50_000, 5), ("deep", 250, 200)];
+    let mut tx = c.begin().await?;
+    for (name, series, episodes) in shapes {
+        let id = |kind: &str| format!("'01{kind}{}'||printf('%020d',x)", name[..1].to_uppercase());
+        let (work, copy, entry) = (id("AAA"), id("BBB"), id("CCC"));
+        let of = format!("((x-1)/{episodes}+1)");
+        let copy_of = copy.replace("',x)", &format!("',{of})"));
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("
+            INSERT INTO collections(id,mediahost_id,remote_id,media_type,epoch,version) VALUES('{name}','scale','{name}','series','scale',1);
+            INSERT INTO collection_roots VALUES('root-{name}','{name}','{name}','/{name}',1);
+            INSERT INTO libraries VALUES('{name}','{name}','series'); INSERT INTO library_collections VALUES('{name}','{name}','series',0);
+            WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{series})
+            INSERT INTO library_items(id,media_type,title,title_key,year,singleton)
+            SELECT {work},'series',printf('{name} %06d',x),printf('{name} %06d',x),2000,'' FROM n;
+            WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{series})
+            INSERT INTO collection_items(id,collection_id,root_id,occurrence,title,year,library_item_id,description_json)
+            SELECT {copy},'{name}','root-{name}','copy'||x,printf('{name} %06d',x),2000,{work},'{{}}' FROM n;
+            WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{series}*{episodes})
+            INSERT INTO media_entries(id,collection_id,item_id,occurrence,kind,title)
+            SELECT {entry},'{name}',{copy_of},'e'||x,'episode','Episode '||x FROM n;
+            WITH RECURSIVE n(x) AS(VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<{series}*{episodes})
+            INSERT INTO media_entry_episodes(entry_id,ordinal,numbering,season,episode)
+            SELECT {entry},1,'season',(x-1)%{episodes}/25+1,(x-1)%{episodes}%25+1 FROM n;"))).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    c.close().await?;
+    let s = Store::open(path).await?;
+    let mut misses = Vec::new();
+    for (library, series, episodes) in shapes {
+        for offset in [0, series / 2, series - 200] {
+            let mut runs = Vec::new();
+            for _ in 0..RUNS {
+                let started = std::time::Instant::now();
+                let page = s
+                    .browse_page(library, offset, 200, "", "title", None)
+                    .await?
+                    .0;
+                let listed = started.elapsed();
+                ensure!(page.len() as u32 == 200.min(series - offset), "wrong page");
+                let mut played: std::collections::BTreeMap<_, _> = page
+                    .iter()
+                    .map(|item| {
+                        let all: std::collections::BTreeSet<_> = (0..episodes)
+                            .map(|n: u32| (Some(n / 25 + 1), n % 25 + 1))
+                            .collect();
+                        (item.id.clone(), all)
+                    })
+                    .collect();
+                // One is short of its last episode, so the answer is looked at.
+                let short = page[page.len() / 2].id.clone();
+                played.get_mut(&short).context("series")?.pop_last();
+                let started = std::time::Instant::now();
+                let finished = s.finished_series(library, &played).await?;
+                let judged = started.elapsed();
+                ensure!(
+                    finished.len() == page.len() - 1 && !finished.contains(&short),
+                    "wrong finished series"
+                );
+                runs.push((listed.as_millis(), judged.as_millis()));
+            }
+            println!(
+                "{series} series of {episodes}, all watched: offset {offset} limit 200, page + state {runs:?} ms"
+            );
+            let worst = runs.iter().map(|(a, b)| a + b).max().unwrap_or_default();
+            if worst > 200 {
+                misses.push(format!("{library} offset {offset}: {worst} ms"));
+            }
+        }
+    }
+    s.close().await;
+    ensure!(
+        misses.is_empty(),
+        "watched series exceeded the 200 ms target: {misses:?}"
+    );
+    Ok(())
 }
 
 /// Song search against the same 200 ms target (NFR-1), at NFR-1's 50k and at

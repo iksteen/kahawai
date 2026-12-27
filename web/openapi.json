@@ -9,7 +9,7 @@
     },
     "version": "0.0.0-dev"
   },
-  "x-kahawai-source-sha256": "1d605d9863fc96aa5a86b49ccc3c13a83e787196dd949cebe43d0738d416c8c1",
+  "x-kahawai-source-sha256": "ff521a556dea91013232aeea282e70f4daffedf658e7c369835314d801b2088a",
   "paths": {
     "/admin/v1/catalogue/collections": {
       "get": {
@@ -10316,7 +10316,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Explicit children, or absent to mark just the addressed item."
+            "description": "Explicit children, or absent to mark the addressed item. For a series\nthat is every episode it holds now; one that arrives later is unwatched."
           },
           "played": {
             "type": "boolean"
