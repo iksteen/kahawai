@@ -28,7 +28,7 @@ the Store. SQLx rejects changed applied migrations and unknown applied versions;
 each migration's schema/data changes and success record commit together. Failed
 upgrades leave earlier committed migrations intact and can be retried on open.
 There is one serialized writer and three query-only readers, using the existing
-`kahawai-sqlite` implementation without custom cache tuning.
+`kahawai-sqlite` implementation, each with 8 MiB of page cache as in hub.db.
 
 The earlier disposable mediadb databases predate this migration history and must
 be discarded and recreated once. They are not silently adopted or relabelled. From
@@ -242,7 +242,8 @@ current identities, and verifies resurrection without restoring deleted assignme
 `scale` uses an optimized release build and directly seeds a synthetic
 50k-active-title/250k-file fixture with half the titles provider-assigned plus 50k
 archived items. It gates first, middle and last 100-result pages on the browse
-target. It measures database browsing, not end-to-end HTTP latency or mediahost
+target. Each page is timed nine times and the worst counts, because the readers
+of a pool need not be equally fast. It measures database browsing, not end-to-end HTTP latency or mediahost
 ingestion throughput.
 
 `create` initializes an empty media database; `migrate` opens an existing one and

@@ -82,7 +82,16 @@ async fn connect(path: &Path, migrator: Migrator) -> Result<Store> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal);
+        .journal_mode(SqliteJournalMode::Wal)
+        // 8 MiB of page cache per connection (negative = KiB), as in hub.db.
+        // SQLite's default 2 MB is smaller than the index a browse page walks:
+        // the last page of 50k films took 76 ms on one of the three readers
+        // and 590 ms on the other two, for as long as they lived. Measured at
+        // 2/4/8/16/64 MiB, all readers are the fast one from 8 up. The bundled
+        // SQLite counts one budget over all connections in the process, so in a
+        // hub this database used to live off hub.db's cache. These four
+        // connections now add 4 x 8 MiB to that budget, taken as pages are read.
+        .pragma("cache_size", "-8192");
     initialized(options.clone(), options.read_only(true), 3, migrator).await
 }
 

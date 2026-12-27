@@ -1047,12 +1047,13 @@ audio/video byte separation for manual playback testing; see
 ## Non-functional (NFR)
 
 - [x] NFR-1 Performance. Browse latency is gated at 50k library items by
-      `tests/scale_bench.rs`, including deep pages and dense search.
+      `scripts/kahawai-mediadb.sh scale`, including deep pages and dense
+      search.
       Start latency and concurrent playback are exercised by
       `scripts/kahawai-latency.sh` against the live fleet.
 - [x] NFR-2 Scale targets. The library model supports 250k files across
-      collections, exercised by `tests/scale_bench.rs`. Its 250k run records
-      browse latency; the 200 ms response target applies at 50k (NFR-1).
+      collections, exercised by the same `scale` check. It holds song search over
+      250k tracks to the target too; the 200 ms response target applies at 50k (NFR-1).
       Five full video executors exercised together (four enrolled
       transcoders plus AIO's enabled local transcoder): eleven concurrent
       video transcodes filled every box to its own max_sessions and no

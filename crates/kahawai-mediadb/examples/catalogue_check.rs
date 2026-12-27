@@ -281,6 +281,11 @@ async fn verify_lifecycle(path: &Path, archived: bool) -> Result<()> {
     );
     Ok(())
 }
+/// How often each page is timed; the worst is the verdict. A pool hands out its
+/// readers in turn, and one timing says nothing about the others: a cache too
+/// small for the query left two of three readers eight times slower for good.
+const RUNS: usize = 9;
+
 async fn scale(path: &Path) -> Result<()> {
     let s = Store::create(path).await?;
     s.close().await;
@@ -332,24 +337,27 @@ async fn scale(path: &Path) -> Result<()> {
     c.close().await?;
     let s = Store::open(path).await?;
     for offset in [0, 25000, 49900] {
-        let started = std::time::Instant::now();
-        let page = s.browse("scale", offset, 100).await?;
-        let elapsed = started.elapsed();
-        ensure!(page.len() == 100, "wrong scale page count");
-        for (position, item) in page.iter().enumerate() {
-            ensure!(
-                item.id == format!("w{}", offset as usize + position + 1)
-                    && item.copy_ids.len() == 1,
-                "wrong scale page membership"
-            );
+        let mut runs = Vec::new();
+        for _ in 0..RUNS {
+            let started = std::time::Instant::now();
+            let page = s.browse("scale", offset, 100).await?;
+            runs.push(started.elapsed().as_millis());
+            ensure!(page.len() == 100, "wrong scale page count");
+            for (position, item) in page.iter().enumerate() {
+                ensure!(
+                    item.id == format!("w{}", offset as usize + position + 1)
+                        && item.copy_ids.len() == 1,
+                    "wrong scale page membership"
+                );
+            }
         }
         println!(
-            "50k active + 50k archived items / 25k assignments / 250k files: offset {offset}, 100 results, {} ms",
-            elapsed.as_millis()
+            "50k active + 50k archived items / 25k assignments / 250k files: offset {offset}, 100 results, {runs:?} ms",
         );
+        let worst = runs.into_iter().max().unwrap_or_default();
         ensure!(
-            elapsed <= std::time::Duration::from_millis(200),
-            "browse exceeded the 200 ms target: {elapsed:?}"
+            worst <= 200,
+            "browse exceeded the 200 ms target: {worst} ms"
         );
     }
     s.close().await;
