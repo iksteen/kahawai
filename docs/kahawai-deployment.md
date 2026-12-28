@@ -67,26 +67,69 @@ updates.
 
 ```sh
 scripts/kahawai-mac.sh stage
-scripts/kahawai-silence.sh ingmar@192.168.0.109 --stage
+scripts/kahawai-silence.sh --stage
 scripts/kahawai-restart.sh all-in-one --build
 scripts/kahawai-mac.sh activate
-scripts/kahawai-silence.sh ingmar@192.168.0.109 --activate
+scripts/kahawai-silence.sh --activate
 ```
 
 Mac staging builds in `target/staged` and requires the patched
 `/opt/homebrew/Cellar/kahawai-gstreamer/1.28.10` keg, checks dynamic links and signs
 both binaries. Activation saves `.previous` binaries, replaces both executable
 paths and kills the old daemon PIDs so launchd respawns them; it verifies changed
-PIDs and fresh startup/link log entries. NAS staging writes `.kahawai-stage`;
-activation preserves `.previous` binaries and checks the old processes stopped
-before starting the replacements. Back up the local AIO binary before rebuilding
-as well. If verification fails, restore the saved binaries on **all** hosts and
-restart the fleet together. Check the release's database migration requirements
-before planning a rollback.
+PIDs and fresh startup/link log entries. For silence see the next section.
+Back up the local AIO binary before rebuilding as well. If verification fails,
+restore the saved binaries on **all** hosts and restart the fleet together
+(`scripts/kahawai-silence.sh --rollback` on silence). Check the release's
+database migration requirements before planning a rollback.
 
 Verify hub health/build, new satellite link logs, patched GStreamer linkage and
 actual direct/remux/transcode playback after activation. A build alone is not a
 successful rollout.
+
+## silence: satellites in containers
+
+silence (the NAS) runs the mediahost and the transcoder in a container each,
+from `/srv/docker/kahawai`. The image holds what rarely changes: Arch, the
+patched `kahawai-gstreamer` package and Intel's video driver. The programs are
+not in it; both containers mount `bin/`. A deploy is therefore a file copy:
+
+```sh
+scripts/kahawai-silence.sh                    # build here, copy, switch, verify
+scripts/kahawai-silence.sh --mediahost-only   # leave the transcoder alone
+scripts/kahawai-silence.sh --stage            # build and copy only
+scripts/kahawai-silence.sh --activate         # switch to the staged programs
+scripts/kahawai-silence.sh --rollback         # back to the ones before that
+```
+
+| Path in `/srv/docker/kahawai` | What it is |
+|---|---|
+| `bin/kahawai-{mediahost,transcoder}` | the running programs; `.next`, `.previous` and `.failed` beside them belong to the script |
+| `config/kahawai.toml` | both satellites' config |
+| `mediahost/`, `transcoder/` | their `state_dir`s: identity and catalogue |
+| `compose.yml`, `Dockerfile`, `kahawai-gstreamer-*.pkg.tar.zst` | the containers and their image |
+
+systemd watches the files. A program that is replaced restarts its own container
+(`kahawai-mediahost.path`, `kahawai-transcoder.path`), and `touch` on it is a
+plain restart. Saving `kahawai.toml` first runs `doctor` with the new config and
+restarts both only if that passes (`kahawai-config.path`); otherwise the old
+config stays in use and `systemctl status kahawai-config` says why. The deploying
+user owns `bin/` and `config/` and needs neither root nor Docker rights. Replace
+a program with a rename, never by copying over the running one; the script does.
+
+The containers run without privileges and with a read-only root. The mediahost
+sees the media read-only; the transcoder sees none, only `/dev/dri/renderD128`.
+Logs go to the journal: `journalctl CONTAINER_NAME=kahawai-mediahost`.
+
+The programs must be built against the GStreamer version in the image. The
+script compares the local package with the package file on silence and refuses
+to deploy on a difference. A new GStreamer needs root on silence: put the new
+package file in `/srv/docker/kahawai` (and remove the old one), rebuild with
+`sudo silence-update kahawai`, then deploy the satellites built against it.
+
+`silence-update` is that machine's own command for updating everything it runs
+in Docker. For Kahawai it rebuilds the image with current packages and refuses
+it if `doctor` would lose a capability it has now. It never touches the programs.
 
 ## Reverse proxy
 
@@ -239,13 +282,12 @@ existing deployments with no `[gstreamer]`, Kahawai merges the old
 the global section by seeding that union before adding newly measured failures,
 so the compatibility cutover cannot discard an operator's old policy.
 
-The dev box and Silence both run the `kahawai-gstreamer` package (AUR) in
-`/opt/kahawai-gstreamer`. `scripts/kahawai-gst-env.sh` points a script's builds
-and processes at it. The Silence deploy script builds the satellites here
-against that tree's headers and refuses to deploy unless Silence's package is
-the same GStreamer version. It runs both satellite processes with only its
-library path, refuses to restart them unless `matroskademux` resolves inside
-`/opt`, and checks that the started processes mapped `/opt`'s libgstreamer.
+The dev box and the containers on silence both run the `kahawai-gstreamer`
+package (AUR) in `/opt/kahawai-gstreamer`. `scripts/kahawai-gst-env.sh` points a
+script's builds and processes at it. The silence deploy script builds the
+satellites here against that tree's headers and refuses to deploy unless the
+containers' package is the same GStreamer version. There is no other GStreamer
+in their image, and its library path points at `/opt`.
 This matters for segment analysis: it now runs inside the mediahost process and
 must see the same patched demuxers as scans and playback workers.
 
@@ -300,7 +342,7 @@ installations retain their libraries, assignments, downloads and current history
    to protocol 4. Within protocol 4, priority hints need 4.1, deep rescans need
    4.2, and revision-tagged subtitle extraction needs 4.3. Update mediahosts to
    4.3 for image extraction/OCR; older peers retain lease-based text extraction.
-   For silence: `scripts/kahawai-silence.sh silence --mediahost-only`.
+   For silence: `scripts/kahawai-silence.sh --mediahost-only`.
 3. Start the mediahosts with their preserved state directories, then the hub.
    Verify both database migration histories, satellite connections, collection
    inventory and library access. On the first legacy conversion, create libraries
@@ -332,8 +374,10 @@ restore and corruption refusal; `scripts/kahawai-mediadb.sh check-live` checks
 real-process ingestion, playback, source edits and restart/replay. For the legacy
 cutover, run `python3 scripts/kahawai-upgrade-check.py OLD_BINARY NEW_BINARY`;
 it creates disposable profiles and checks upgrade, two-database restore, and
-rollback using the old binary. With a deployed mediahost, run
-`KAHAWAI_BIN=NEW_BINARY python3 scripts/kahawai-remote-subtitles-check.py silence`.
+rollback using the old binary. With a host that has `~/kahawai-mediahost` and the
+`kahawai-gstreamer` package installed directly, run
+`KAHAWAI_BIN=NEW_BINARY python3 scripts/kahawai-remote-subtitles-check.py HOST`
+(silence no longer qualifies: its GStreamer exists only inside the containers).
 That check uses `~/.ssh/id_rsa_agent` by default (an optional second argument
 overrides it), creates its own remote mediahost and generated media, and checks
 embedded text, OCR and ASS overlays across a replacement at the same path.
@@ -494,7 +538,7 @@ scripts/kahawai-mac.sh setup
 # so no build can give one SQLite, axum or Tesseract.
 # (the `kahawai` binary keeps everything, incl. all-in-one, for the dev
 # box). silence: scripts/kahawai-silence.sh builds both satellite
-# binaries here (same arch) and ships + restarts them.
+# binaries here (same arch) and copies them into its containers' bin/.
 #
 # from the dev box, per deploy: sync tracked files and web/dist, delete
 # satellite files the repo has dropped, build both binaries, sign both,
