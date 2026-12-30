@@ -342,9 +342,11 @@ jobs:
     runs-on: ubuntu-26.04
     permissions:
       contents: write
+      packages: write
     env:
       GH_TOKEN: ${{ github.token }}
       IMAGE: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/kahawai
+      GHCR_IMAGE: ghcr.io/${{ github.repository }}
       TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       RELEASE_COMMIT: ${{ needs.prepare.outputs.release_commit }}
@@ -364,16 +366,28 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Publish multi-architecture manifest
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Publish multi-architecture manifests
         run: |
           amd64="$(cat "$RUNNER_TEMP/release-assets/digest-amd64.txt")"
           arm64="$(cat "$RUNNER_TEMP/release-assets/digest-arm64.txt")"
-          refs=(--tag "$IMAGE:$VERSION")
+          tags=("$VERSION")
           if test "$PRERELEASE" = false; then
-            minor="${VERSION%.*}"
-            refs+=(--tag "$IMAGE:$minor" --tag "$IMAGE:latest")
+            tags+=("${VERSION%.*}" latest)
           fi
-          docker buildx imagetools create "${refs[@]}" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          # Both registries get the tested digests from Docker Hub. GHCR goes
+          # first: if copying there fails, no Docker Hub tag has moved yet.
+          for image in "$GHCR_IMAGE" "$IMAGE"; do
+            refs=()
+            for tag in "${tags[@]}"; do
+              refs+=(--tag "$image:$tag")
+            done
+            docker buildx imagetools create "${refs[@]}" "$IMAGE@$amd64" "$IMAGE@$arm64"
+          done
       - name: Package stamped source and checksums
         run: |
           assets="$RUNNER_TEMP/release-assets"

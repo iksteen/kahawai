@@ -17,8 +17,9 @@ bundle GStreamer or its plugins and are not a supported native installation.
 3. CI builds from the fully qualified branch ref, never the original tag. It
    runs source checks, builds and tests the pinned media stack natively on
    Linux amd64 and arm64, and smoke-tests each exact pushed image digest.
-4. Only after both architectures pass does CI create the named Docker Hub
-   manifest and publish the draft GitHub Release.
+4. Only after both architectures pass does CI create the named manifests on
+   GitHub's container registry and Docker Hub, and publish the draft GitHub
+   Release.
 
 The tag and branch deliberately have the same short name. Use explicit refs
 when inspecting them:
@@ -29,7 +30,10 @@ git show refs/heads/v1.2.3
 ```
 
 Stable releases publish Docker tags `X.Y.Z`, `X.Y`, and `latest`. Release
-candidates publish only their exact `X.Y.Z-rc.N` tag.
+candidates publish only their exact `X.Y.Z-rc.N` tag. Docker Hub
+(`<username>/kahawai`) and GitHub (`ghcr.io/iksteen/kahawai`) get the same tags
+for the same tested digests. The images are built and smoke-tested once, on
+Docker Hub, and copied to GitHub from there.
 
 ## Failure and retry
 
@@ -55,6 +59,10 @@ evidence for this project.
   `<username>/kahawai`.
 - `DOCKERHUB_TOKEN`: token allowed to push that repository.
 
-The workflow's GitHub token needs permission to create the stamped branch and
-draft/publish releases. The workflow records the stamped commit in release
-notes, OCI labels, the attached source archive, and checksums.
+The workflow's GitHub token needs permission to create the stamped branch,
+draft/publish releases, and write packages; GitHub's container registry needs no
+secret of its own. After the first release that publishes there, check that the
+`kahawai` package is public: its visibility is separate from the repository's.
+
+The workflow records the stamped commit in release notes, OCI labels, the
+attached source archive, and checksums.
