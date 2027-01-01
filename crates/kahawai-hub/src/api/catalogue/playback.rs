@@ -219,15 +219,9 @@ pub(crate) async fn catalogue_playback(
             return Ok(Json(detail));
         }
     };
-    let capture = input.capture(&parts, &id).map_err(internal)?;
-    let mut subtitles = crate::sessions::catalogue::listing(
-        &id,
-        &parts,
-        &info,
-        neg.profile(),
-        &neg.ass,
-        &capture.subtitles,
-    );
+    let capture = input.capture(&parts, &id).await.map_err(internal)?;
+    let mut subtitles =
+        crate::sessions::catalogue::listing(&id, &parts, &info, neg.profile(), &neg.ass, &capture);
     for s in &mut subtitles {
         s.deletable = s.track.origin == "downloaded"
             && (claims.admin || s.track.created_by.as_deref() == Some(&claims.sub));

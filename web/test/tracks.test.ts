@@ -111,3 +111,27 @@ test('several English rows are told apart by name, else by what they are', () =>
     subtitleLabel({ ...row, origin: 'downloaded', format: 'srt', label: 'Silo.S01E01.WEB' }),
   ).toBe('en · srt · downloaded')
 })
+
+test('what the hub worked out itself is called probable', () => {
+  const row = {
+    language: 'en',
+    format: 'pgs',
+    origin: 'embedded',
+    delivery: 'overlay',
+    guessed: true,
+  }
+  expect(subtitleLabel({ ...row, forced: true })).toBe('en · probably forced · pgs')
+  expect(subtitleLabel({ ...row, label: 'English', hearing_impaired: true })).toBe(
+    'en · English · probably SDH · pgs',
+  )
+  // The text read from that track is the same lines.
+  expect(
+    subtitleLabel({
+      ...row,
+      format: 'srt',
+      origin: 'ocr',
+      delivery: 'text',
+      hearing_impaired: true,
+    }),
+  ).toBe('en · probably SDH · srt · ocr')
+})

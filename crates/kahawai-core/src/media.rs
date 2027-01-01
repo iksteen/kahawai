@@ -551,7 +551,9 @@ pub struct SubtitleStream {
 /// ("English [SDH]"), and anime marks its partial tracks "Signs/Songs" and
 /// never flags them, while a remainder of forced tracks carry the Matroska
 /// flag and no name at all. Consumers read these booleans; nothing after
-/// the probe looks at a title to decide them again.
+/// the probe looks at a title to decide them again. Where neither source says
+/// anything, the hub may still tell from what the track holds; that is its
+/// finding, marked as such in a listing, and never written here.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct SubtitleVariant {
     /// Only the parts the audio does not already carry: foreign-language

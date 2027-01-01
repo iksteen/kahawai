@@ -132,6 +132,7 @@ export function subtitleLabel(track: {
   forced?: boolean
   hearing_impaired?: boolean
   commentary?: boolean
+  guessed?: boolean
 }): string {
   // An embedded track's own name often says what it is ("English [SDH]"). When
   // it does not, the flags do: several rows named "English" are otherwise
@@ -145,8 +146,9 @@ export function subtitleLabel(track: {
   ]
     .filter(Boolean)
     .join(', ')
+  // HUB-32e: what the hub worked out itself is likely, not certain.
   const named = own ? ` · ${own}` : ''
-  const name = kind ? `${named} · ${kind}` : named
+  const name = kind ? `${named} · ${track.guessed ? 'probably ' : ''}${kind}` : named
   const origin =
     track.origin === 'sidecar'
       ? ' · file'

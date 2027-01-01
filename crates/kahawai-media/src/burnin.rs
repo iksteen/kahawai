@@ -248,6 +248,44 @@ fn decode_sets(data: &[u8]) -> Result<(String, Option<Vec<u8>>, Vec<SetBlock>)> 
     Ok((codec, codec_private, blocks))
 }
 
+/// How many display sets a stored extraction holds, without keeping any: the
+/// payloads are bitmaps, and a full track is megabytes of them.
+pub fn count_sets(path: &std::path::Path) -> Result<usize> {
+    use std::io::Read;
+    let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+    // The same sniff as `decode_sets`.
+    let compressed = std::io::BufRead::fill_buf(&mut file)?.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]);
+    let mut data: Box<dyn std::io::BufRead> = if compressed {
+        Box::new(std::io::BufReader::new(
+            zstd::stream::read::Decoder::with_buffer(file)?,
+        ))
+    } else {
+        Box::new(file)
+    };
+    fn skip(data: &mut dyn std::io::BufRead, n: u64) -> Result<()> {
+        let skipped = std::io::copy(&mut data.take(n), &mut std::io::sink())?;
+        anyhow::ensure!(skipped == n, "display-set file truncated");
+        Ok(())
+    }
+    let mut magic = [0u8; 4];
+    data.read_exact(&mut magic)?;
+    anyhow::ensure!(&magic == b"KBS1", "not a display-set file");
+    let mut codec = [0u8; 2];
+    data.read_exact(&mut codec)?;
+    skip(&mut data, u16::from_le_bytes(codec).into())?;
+    let mut size = [0u8; 4];
+    data.read_exact(&mut size)?;
+    skip(&mut data, u32::from_le_bytes(size).into())?;
+    let mut sets = 0;
+    while !data.fill_buf()?.is_empty() {
+        skip(&mut data, 16)?; // start and duration
+        data.read_exact(&mut size)?;
+        skip(&mut data, u32::from_le_bytes(size).into())?;
+        sets += 1;
+    }
+    Ok(sets)
+}
+
 /// Timeline from sets someone else read for us (the mediahost walks
 /// the index on its own disk — see `subindex::extract_image_track`).
 pub fn timeline_from_file(path: &std::path::Path) -> Result<Option<Timeline>> {
@@ -439,6 +477,14 @@ mod tests {
         // The compressed form decodes to the same thing — the reader
         // sniffs, so compressed and raw files coexist in the cache.
         let packed = super::encode_sets_zstd("S_HDMV/PGS", Some(b"size: 720x576"), &blocks);
+        let dir = tempfile::tempdir().unwrap();
+        for data in [&bytes, &packed] {
+            let path = dir.path().join("track.sets");
+            std::fs::write(&path, data).unwrap();
+            assert_eq!(super::count_sets(&path).unwrap(), blocks.len());
+        }
+        std::fs::write(dir.path().join("cut.sets"), &bytes[..bytes.len() - 1]).unwrap();
+        assert!(super::count_sets(&dir.path().join("cut.sets")).is_err());
         assert_ne!(
             packed[..4],
             bytes[..4],

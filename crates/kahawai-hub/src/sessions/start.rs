@@ -118,7 +118,7 @@ impl Sessions {
         let (parts, info, sp, mode) = input
             .negotiate(&mut neg, mode, start.source_fingerprint.as_deref())
             .await?;
-        let mut catalogue = input.capture(&parts, item_id)?;
+        let mut catalogue = input.capture(&parts, item_id).await?;
         let captured = catalogue.clone();
         let resume_fingerprint = catalogue::fingerprint(&parts);
         let start_ms = {
@@ -219,7 +219,7 @@ impl Sessions {
                 .await
                 {
                     Ok(Ok(())) => {
-                        *captured = input.capture(&parts, item_id)?;
+                        *captured = input.capture(&parts, item_id).await?;
                         neg.ass.overlay_ready = true;
                         neg.raster_sources
                             .get_or_insert_default()

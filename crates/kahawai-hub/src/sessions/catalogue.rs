@@ -65,6 +65,8 @@ pub struct CatalogueSession {
     pub item_ids: Vec<String>,
     pub segments: Vec<crate::segments::Segment>,
     pub subtitles: Vec<crate::tracks::Track>,
+    /// What the hub worked out about tracks the file leaves unlabelled.
+    pub(crate) findings: crate::subtitles::kinds::Findings,
 }
 pub(crate) fn fingerprint(parts: &[PartSource]) -> String {
     if parts
@@ -208,9 +210,9 @@ impl CataloguePlayback {
         let mut candidates = self.candidates()?;
         let mut raster = std::collections::HashSet::new();
         for (parts, _) in &candidates {
-            let capture = self.capture(parts, &self.item.parent_id)?;
-            neg.ocr_set.extend(ocr_sources(&capture.subtitles));
-            if capture.subtitles.iter().any(|t| t.origin == "raster") {
+            let (_, subtitles) = self.subtitles(parts, &self.item.parent_id)?;
+            neg.ocr_set.extend(ocr_sources(&subtitles));
+            if subtitles.iter().any(|t| t.origin == "raster") {
                 raster.insert(parts[0].file_id.clone());
             }
         }
@@ -225,9 +227,12 @@ impl CataloguePlayback {
             .is_some_and(|r| r.contains(&choice.0[0].file_id));
         Ok(choice)
     }
-    pub(crate) fn capture(&self, parts: &[PartSource], item: &str) -> Result<CatalogueSession> {
-        let (index, rendition) = self
-            .item
+    /// Which rendition these parts are.
+    fn rendition(
+        &self,
+        parts: &[PartSource],
+    ) -> Result<(usize, &kahawai_mediadb::PlaybackRendition)> {
+        self.item
             .renditions
             .iter()
             .enumerate()
@@ -238,7 +243,41 @@ impl CataloguePlayback {
                         .is_some_and(|p| p.file_id == FileId::Catalogue(f.id.clone()))
                 })
             })
-            .context("chosen rendition missing from snapshot")?;
+            .context("chosen rendition missing from snapshot")
+    }
+    /// The file's own tracks, then what the hub holds for it besides:
+    /// downloads, OCR answers and rasters.
+    pub(super) fn subtitles(
+        &self,
+        parts: &[PartSource],
+        item: &str,
+    ) -> Result<(Vec<crate::tracks::Track>, Vec<crate::tracks::Track>)> {
+        let (_, rendition) = self.rendition(parts)?;
+        let physical = tracks(item, &parts[0], rendition.files[0].media.as_ref().unwrap());
+        let downloads = downloaded_tracks(rendition, item, &parts[0])?;
+        let parents = physical
+            .iter()
+            .chain(&downloads)
+            .cloned()
+            .collect::<Vec<_>>();
+        let generated = crate::subtitles::catalogue::cached(&self.subtitle_cache, &parents)?;
+        Ok((physical, downloads.into_iter().chain(generated).collect()))
+    }
+    pub(crate) async fn capture(
+        &self,
+        parts: &[PartSource],
+        item: &str,
+    ) -> Result<CatalogueSession> {
+        let (index, rendition) = self.rendition(parts)?;
+        let (physical, subtitles) = self.subtitles(parts, item)?;
+        // Reads every comparable track, and a disc's worth of pictures the
+        // first time: not on a thread other requests are waiting for.
+        let cache = self.subtitle_cache.clone();
+        let findings = tokio::task::spawn_blocking(move || {
+            crate::subtitles::kinds::findings(&cache, &physical)
+        })
+        .await
+        .context("comparing subtitle tracks")?;
         let item_ids =
             if let kahawai_mediadb::EntryKind::Episode { episodes } = &rendition.entry.data.kind {
                 let mut ids = std::collections::BTreeSet::new();
@@ -262,20 +301,8 @@ impl CataloguePlayback {
             };
         Ok(CatalogueSession {
             segments: rendition_segments(rendition, parts),
-            subtitles: {
-                let downloads = downloaded_tracks(rendition, item, &parts[0])?;
-                let parents = tracks(item, &parts[0], rendition.files[0].media.as_ref().unwrap())
-                    .into_iter()
-                    .chain(downloads.iter().cloned())
-                    .collect::<Vec<_>>();
-                downloads
-                    .into_iter()
-                    .chain(crate::subtitles::catalogue::cached(
-                        &self.subtitle_cache,
-                        &parents,
-                    )?)
-                    .collect()
-            },
+            findings,
+            subtitles,
             library_id: self.library_id.clone(),
             parent_id: self.item.parent_id.clone(),
             track: self.item.track,
@@ -381,24 +408,37 @@ pub(crate) fn listing(
     info: &kahawai_core::media::MediaInfo,
     profile: &kahawai_core::media::CapabilityProfile,
     ass: &kahawai_media::negotiate::AssPolicy,
-    downloads: &[crate::tracks::Track],
+    captured: &CatalogueSession,
 ) -> Vec<crate::subtitles::TrackListing> {
     let Some(part) = parts.first() else {
         return vec![];
     };
     tracks(item, part, info)
         .into_iter()
-        .chain(downloads.iter().cloned())
-        .map(|track| {
+        .chain(captured.subtitles.iter().cloned())
+        .filter_map(|mut track| {
+            use crate::subtitles::kinds::Finding;
+            // OCR and raster rows are the same cues as their parent.
+            let finding = captured
+                .findings
+                .get(&track.derived_from.unwrap_or(track.id));
+            match finding {
+                // Still there to be fetched by id, just nothing to offer.
+                Some(Finding::Empty) => return None,
+                Some(Finding::Forced) => track.variant.forced = true,
+                Some(Finding::HearingImpaired) => track.variant.hearing_impaired = true,
+                None => {}
+            }
             let burn_capable =
                 track.acquired.is_none() || matches!(track.format.as_str(), "ass" | "ssa");
             let (delivery, note) = crate::tracks::delivery(&track, profile, burn_capable, ass);
-            crate::subtitles::TrackListing {
+            Some(crate::subtitles::TrackListing {
                 track,
+                guessed: finding.is_some(),
                 delivery,
                 note,
                 deletable: false,
-            }
+            })
         })
         .collect()
 }
@@ -416,7 +456,7 @@ impl Session {
             &self.info,
             self.effective_profile(),
             self.ass_policy(),
-            &self.catalogue.subtitles,
+            &self.catalogue,
         )
     }
     pub(crate) fn physical_source(&self) -> Option<crate::subtitles::FileSource> {

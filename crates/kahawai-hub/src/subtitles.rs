@@ -4,6 +4,7 @@
 //! remain in the durable on-disk cache because rebuilding demuxes the source.
 
 pub(crate) mod catalogue;
+pub(crate) mod kinds;
 mod recovery;
 pub(crate) mod work;
 
@@ -41,6 +42,10 @@ pub struct SubtitleEntry {
 pub struct TrackListing {
     #[serde(flatten)]
     pub track: crate::tracks::Track,
+    /// `forced` or `hearing_impaired` is what the hub worked out from the
+    /// track itself (HUB-32e), because its file does not say. Act on it like
+    /// any other, and tell the viewer it is probable rather than certain.
+    pub guessed: bool,
     pub delivery: crate::tracks::Delivery,
     pub note: &'static str,
     /// May the REQUESTING user remove this track? Computed per request
@@ -906,6 +911,7 @@ impl Subtitles {
             &blocks,
         );
         recovery::publish(&path, &bytes)?;
+        kinds::keep_count(&path, blocks.len())?;
         Ok(())
     }
 

@@ -361,6 +361,23 @@ audio/video byte separation for manual playback testing; see
       OP/ED), because cost follows the COMPOSITION CHANGE RATE and
       every real script sits at 2-7% — numbers and method in the
       `assraster` module doc.
+- [x] HUB-32e Kinds for unlabelled subtitle tracks (`subtitles/kinds.rs`):
+      forced by length (at most 15% of the longest track beside it, which
+      has at least 100 lines; beside a styled script also under 100 lines
+      itself), hearing-impaired by wording (bracketed
+      sounds in 3% of the lines, twice as often as beside it, in
+      a track at least half as long), or in
+      English only by length while two tracks have not been read. Works on
+      text, PGS and VobSub; wording needs the OCR model of the language.
+      Listings carry `guessed`, the web menu says "probably", and empty
+      tracks are left out. Measured on 2,459 files with several tracks in
+      one language: 271 forced, 288 hearing-impaired and 88 empty tracks
+      found; against the files' own labels the wording rule finds 95% and
+      wrongly takes 15 of 2,402. About 1 ms per listing (38 ms at most);
+      counting a picture track costs up to half a second once, and the
+      count is kept beside its display sets. Known limits: two tracks of
+      nearly equal length without sounds stay unlabelled, as do
+      sidecars and downloads
 - [x] HUB-10 Multi-user: accounts with create and delete, a settable admin
       flag,
       per-user watch state, and per-library access grants — a

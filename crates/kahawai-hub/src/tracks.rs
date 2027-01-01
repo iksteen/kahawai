@@ -39,8 +39,10 @@ pub struct Track {
     #[schema(required)]
     pub label: Option<String>,
     /// Forced / hearing-impaired / commentary, as the probe settled them.
-    /// Copied from the stored probe, never re-derived from `label`. OCR and
-    /// raster rows carry their parent's, since they are the same cues.
+    /// Copied from the stored probe, never re-derived from `label`. Where the
+    /// probe found none, a listing may fill in what the track's own content
+    /// shows, and says so (`TrackListing::guessed`). OCR and raster rows carry
+    /// their parent's, since they are the same cues.
     #[serde(flatten)]
     pub variant: kahawai_core::media::SubtitleVariant,
     pub machine: bool,

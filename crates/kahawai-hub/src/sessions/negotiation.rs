@@ -320,7 +320,7 @@ impl<'a> Negotiation<'a> {
                 .map(|(p, info)| -> Result<_> {
                     Ok(catalogue::tracks(item, &p[0], info)
                         .into_iter()
-                        .chain(input.capture(p, item)?.subtitles)
+                        .chain(input.subtitles(p, item)?.1)
                         .find(|t| t.id == id))
                 })
                 .transpose()?

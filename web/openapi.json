@@ -9,7 +9,7 @@
     },
     "version": "0.0.0-dev"
   },
-  "x-kahawai-source-sha256": "ff521a556dea91013232aeea282e70f4daffedf658e7c369835314d801b2088a",
+  "x-kahawai-source-sha256": "5ce6f91a2c11adc7eddb2d76b4705a561cff188aca7fc234a27c19ee017ebe5f",
   "paths": {
     "/admin/v1/catalogue/collections": {
       "get": {
@@ -14209,7 +14209,7 @@
       },
       "SubtitleVariant": {
         "type": "object",
-        "description": "What a subtitle track is FOR, beyond its language: settled once, at\nprobe, from the container's flags and the track's name together.\n\nNeither source is enough alone. Measured on a 750-file sample of a real\nlibrary: most hearing-impaired tracks say so only in their name\n(\"English [SDH]\"), and anime marks its partial tracks \"Signs/Songs\" and\nnever flags them, while a remainder of forced tracks carry the Matroska\nflag and no name at all. Consumers read these booleans; nothing after\nthe probe looks at a title to decide them again.",
+        "description": "What a subtitle track is FOR, beyond its language: settled once, at\nprobe, from the container's flags and the track's name together.\n\nNeither source is enough alone. Measured on a 750-file sample of a real\nlibrary: most hearing-impaired tracks say so only in their name\n(\"English [SDH]\"), and anime marks its partial tracks \"Signs/Songs\" and\nnever flags them, while a remainder of forced tracks carry the Matroska\nflag and no name at all. Consumers read these booleans; nothing after\nthe probe looks at a title to decide them again. Where neither source says\nanything, the hub may still tell from what the track holds; that is its\nfinding, marked as such in a listing, and never written here.",
         "properties": {
           "commentary": {
             "type": "boolean",
@@ -14357,7 +14357,7 @@
         "allOf": [
           {
             "$ref": "#/components/schemas/SubtitleVariant",
-            "description": "Forced / hearing-impaired / commentary, as the probe settled them.\nCopied from the stored probe, never re-derived from `label`. OCR and\nraster rows carry their parent's, since they are the same cues."
+            "description": "Forced / hearing-impaired / commentary, as the probe settled them.\nCopied from the stored probe, never re-derived from `label`. Where the\nprobe found none, a listing may fill in what the track's own content\nshows, and says so (`TrackListing::guessed`). OCR and raster rows carry\ntheir parent's, since they are the same cues."
           },
           {
             "type": "object",
@@ -14463,6 +14463,7 @@
           {
             "type": "object",
             "required": [
+              "guessed",
               "delivery",
               "note",
               "deletable"
@@ -14474,6 +14475,10 @@
               },
               "delivery": {
                 "$ref": "#/components/schemas/Delivery"
+              },
+              "guessed": {
+                "type": "boolean",
+                "description": "`forced` or `hearing_impaired` is what the hub worked out from the\ntrack itself (HUB-32e), because its file does not say. Act on it like\nany other, and tell the viewer it is probable rather than certain."
               },
               "note": {
                 "type": "string"
