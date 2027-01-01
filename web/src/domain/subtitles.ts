@@ -6,6 +6,7 @@
 
 import type { TrackListing } from '../api/generated/model/trackListing.ts'
 import { subtitleKindOrder, type SubtitleKind } from './prefs.ts'
+import { langEq } from './tracks.ts'
 
 /// A forced SDH track is still only a subset of the dialogue: forced takes
 /// precedence so the three choices stay exclusive. Track names are not flags.
@@ -60,13 +61,7 @@ export function pickSubtitle<
   for (const want of wishlist) {
     const eligible = subs.filter((s) => auto(s) && !isImageSub(s))
     const hit =
-      want === 'any'
-        ? best(eligible)
-        : best(
-            eligible.filter(
-              (s) => (s.language ?? '').toLowerCase().slice(0, 2) === want.slice(0, 2),
-            ),
-          )
+      want === 'any' ? best(eligible) : best(eligible.filter((s) => langEq(s.language, want)))
     if (hit) return hit
   }
   return null

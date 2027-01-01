@@ -21,6 +21,20 @@ export type Resolved = {
   subTrack: number | null
 }
 
+/// A tag's language, in its shortest spelling and without region or script.
+function primary(tag: string): string {
+  try {
+    return new Intl.Locale(tag.replaceAll('_', '-')).language
+  } catch {
+    return tag.toLowerCase()
+  }
+}
+
+/// `en`, `eng` and `en-GB` are the same wish. `fi` and `fil` are not.
+export function langEq(have: string | null | undefined, want: string): boolean {
+  return !!have && primary(have) === primary(want)
+}
+
 export function resolveTracks(
   prefs: Preference[],
   seriesId: string,
@@ -42,13 +56,6 @@ export function resolveTracks(
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean)
-  /// Two letters is a match: `en` and `eng` and `en-GB` are the same wish.
-  const langEq = (have: string | null | undefined, want: string) => {
-    if (!have) return false
-    const a = have.toLowerCase()
-    const b = want.toLowerCase()
-    return a === b || a.slice(0, 2) === b.slice(0, 2)
-  }
 
   // Audio, most specific first: THIS item's exact track (two English tracks —
   // feature and commentary — are common, so language cannot express the

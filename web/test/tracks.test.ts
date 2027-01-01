@@ -2,7 +2,7 @@ import { expect, test } from 'vitest'
 
 import type { Preference } from '../src/api/generated/model/preference.ts'
 import { sourcePreferenceScope } from '../src/domain/source.ts'
-import { resolveTracks, subtitleLabel } from '../src/domain/tracks.ts'
+import { langEq, resolveTracks, subtitleLabel } from '../src/domain/tracks.ts'
 
 const scope = sourcePreferenceScope([{ source_id: 7, collection_item_id: 'copy-b' }], 7)
 const audio = [{ language: 'eng' }, { language: 'jpn' }, { language: 'eng' }]
@@ -50,6 +50,15 @@ test('shared language choices remain portable across copies', () => {
 
 test('a downloaded subtitle ID remains an exact source preference', () => {
   expect(resolve([{ scope: scope!, key: 'subs.track', value: '-42' }]).subTrack).toBe(-42)
+})
+
+test('a language is matched whole, however it is spelled', () => {
+  for (const same of ['en', 'eng', 'EN', 'en-GB', 'en_US']) expect(langEq(same, 'en')).toBe(true)
+  expect(langEq('ger', 'de')).toBe(true)
+  expect(langEq('fil', 'fi')).toBe(false)
+  expect(langEq('fi', 'fil')).toBe(false)
+  expect(langEq(null, 'en')).toBe(false)
+  expect(langEq('not a tag', 'en')).toBe(false)
 })
 
 test('several English rows are told apart by name, else by what they are', () => {
