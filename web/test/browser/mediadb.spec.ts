@@ -613,6 +613,7 @@ test('rendered ASS overlays use the selected catalogue source and session URL', 
   }
   await put('ass_order', 'overlay,flatten,burn')
   await put('subs.movies', 'any')
+  await put('subs.mode.movies', 'on')
   await page.addInitScript(() =>
     localStorage.setItem(
       'kahawai.capmask',
@@ -676,7 +677,7 @@ test('rendered ASS overlays use the selected catalogue source and session URL', 
     expect(retired).toEqual([])
     await page.goto('/app/')
   } finally {
-    for (const key of ['ass_order', 'subs.movies'])
+    for (const key of ['ass_order', 'subs.movies', 'subs.mode.movies'])
       await put(
         key,
         prefs.find((p: { scope: string; key: string }) => p.scope === '' && p.key === key)?.value ??

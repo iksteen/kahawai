@@ -61,13 +61,18 @@ import {
   type SessionEvent,
 } from '../domain/player-session.ts'
 import { initialSubtitle, needsBurnRestart } from '../domain/track-choice.ts'
-import { subtitleKindOrder, SUBTITLE_KIND, LEGACY_WEB_SUBTITLE_KIND } from '../domain/prefs.ts'
+import { subtitleKindOrder, SUBTITLE_KIND, SUBTITLE_MODE } from '../domain/prefs.ts'
 import { chapterTicks } from '../domain/chapters.ts'
 import { hms } from '../domain/label.ts'
 import type { Segment } from '../api/generated/model/segment.ts'
 import { skipLabel, skipTarget, skippable } from '../domain/segments.ts'
 import { introdbSegments } from '../api/introdb.ts'
-import { initialTracks, tracks as reduceTracks, type TrackEvent } from '../domain/player-tracks.ts'
+import {
+  forcedFor,
+  initialTracks,
+  tracks as reduceTracks,
+  type TrackEvent,
+} from '../domain/player-tracks.ts'
 import { isTypingTarget, playerIntent } from '../domain/player-keys.ts'
 import { keepSessionAlive } from '../domain/keepalive.ts'
 import { maskSummary } from '../domain/capability-mask.ts'
@@ -75,7 +80,7 @@ import { notify } from '../composables/notices.ts'
 import { playerNote } from '../composables/player-note.ts'
 import { putPref as writePref } from '../composables/prefs.ts'
 import { playerPhase } from '../domain/player-phase.ts'
-import { resolveTracks, subtitleLabel } from '../domain/tracks.ts'
+import { FORCED_ONLY, NO_SUBTITLES, resolveTracks, subtitleLabel } from '../domain/tracks.ts'
 import { saveAs } from '../api/download.ts'
 import {
   seekSession,
@@ -285,14 +290,29 @@ const audioOptions = computed(() =>
     label: `${a.language ?? '?'} · ${a.codec} ${a.channels}ch`,
   })),
 )
+/// Off says so when forced lines still show under it, and only then is there a
+/// second, quieter off worth offering.
+const forced = computed(() => forcedFor(trk.value))
 const subtitleOptions = computed(() => [
-  { value: '', label: 'Subtitles off' },
+  ...(forced.value
+    ? [
+        { value: FORCED_ONLY, label: `Off · forced only (${forced.value.language})` },
+        { value: NO_SUBTITLES, label: 'None' },
+      ]
+    : [{ value: FORCED_ONLY, label: 'Subtitles off' }]),
   ...trk.value.subs.map((s) => ({
     value: String(s.id),
     label: subtitleLabel(s),
     disabled: s.delivery === 'none',
   })),
 ])
+
+/// What the selector shows. With no forced lines to withhold, None and Off are
+/// the same thing, and the selector only offers one of them.
+const subtitlePick = computed(() => {
+  const pick = trk.value.subPick ?? FORCED_ONLY
+  return pick === NO_SUBTITLES && !forced.value ? FORCED_ONLY : pick
+})
 
 const selected = computed(() => trk.value.subs.find((s) => String(s.id) === trk.value.subKey))
 const route = computed(() =>
@@ -364,20 +384,25 @@ function resolve() {
     // "subtitles off", which is as much a choice as any track. The prefs
     // pick below is for a FIRST mount, resolved from a snapshot that
     // predates anything chosen mid-episode.
-    if (props.carried?.subKey === '') return
+    const carriedPick = props.carried?.subPick ?? null
+    if (carriedPick === FORCED_ONLY || carriedPick === NO_SUBTITLES) {
+      sendTrack({ type: 'subtitle-chosen', key: carriedPick, onlyIfUnset: true })
+      return
+    }
     // A newly registered copy may give an embedded subtitle a different row
     // ID. Its stream index still identifies it within the same fingerprint;
     // otherwise fall back to the wishlist with an explanation.
-    const carried = props.carried
-      ? (subs.find((s) => String(s.id) === props.carried?.subKey) ??
-        (props.carried.sourceFingerprint === props.session.source_fingerprint &&
-        props.carried.embeddedSub != null
-          ? subs.find(
-              (s) => s.origin === 'embedded' && s.stream_index === props.carried?.embeddedSub,
-            )
-          : undefined))
-      : undefined
-    if (props.carried?.subKey && !carried)
+    const carried =
+      carriedPick !== null
+        ? (subs.find((s) => String(s.id) === carriedPick) ??
+          (props.carried?.sourceFingerprint === props.session.source_fingerprint &&
+          props.carried?.embeddedSub != null
+            ? subs.find(
+                (s) => s.origin === 'embedded' && s.stream_index === props.carried?.embeddedSub,
+              )
+            : undefined))
+        : undefined
+    if (carriedPick !== null && !carried)
       playerNote('The previously selected subtitle is unavailable on this source.')
     const pick =
       carried ??
@@ -386,13 +411,16 @@ function resolve() {
         exactId: subTrackWish,
         wishlist: subsWish,
         kindOrder: subtitleKindOrder(
-          props.prefs.find((p) => p.scope === '' && p.key === SUBTITLE_KIND)?.value ??
-            props.prefs.find((p) => p.scope === '' && p.key === LEGACY_WEB_SUBTITLE_KIND)?.value,
+          props.prefs.find((p) => p.scope === '' && p.key === SUBTITLE_KIND)?.value,
         ),
       })
-    if (!pick) return
     // Never overrides a choice already made.
-    sendTrack({ type: 'subtitle-chosen', key: String(pick.id), onlyIfUnset: true })
+    sendTrack({
+      type: 'subtitle-chosen',
+      key: pick ? String(pick.id) : resolved.whenOff,
+      onlyIfUnset: true,
+    })
+    if (!pick) return
     if (!needsBurnRestart(pick, trk.value.streams)) return
     // Deferred, not dropped, while the pipeline is being steered. This is the
     // one restart caller that is not a button, so a burn re-applied a few
@@ -450,11 +478,11 @@ function giveUp(why: string, gen = health.value.awaitingGen) {
 /// What the viewer is actually watching with right now, for the restart to
 /// hand back to the next mount.
 function liveChoice(): CarriedTracks {
-  const selected = trk.value.subs.find((s) => String(s.id) === trk.value.subKey)
+  const selected = trk.value.subs.find((s) => String(s.id) === trk.value.subPick)
   return {
     audio: trk.value.audio,
     video: trk.value.video,
-    subKey: trk.value.subKey,
+    subPick: trk.value.subPick,
     sourceFingerprint: props.session.source_fingerprint,
     ...(selected?.origin === 'embedded' && selected.stream_index != null
       ? { embeddedSub: selected.stream_index }
@@ -1570,8 +1598,10 @@ function chooseSubtitle(key: string) {
   // Two memory layers (HUB-33): the series remembers the language, and THIS
   // item remembers the exact row — the only spelling that can name a downloaded
   // or OCR track.
-  remember(seriesId, 'subs', key === '' ? 'off' : (picked?.language ?? 'any').toLowerCase())
-  if (exactScope.value) remember(exactScope.value, 'subs.track', key)
+  remember(seriesId, 'subs', picked ? (picked.language ?? 'any').toLowerCase() : 'off')
+  // Which off it is only matters while it is off, so a track leaves it alone.
+  if (!picked) remember(seriesId, SUBTITLE_MODE, key === NO_SUBTITLES ? 'none' : '')
+  if (exactScope.value) remember(exactScope.value, 'subs.track', picked ? key : '')
   // Burn transitions live server-side: a track whose delivery IS burn restarts
   // the pipeline with it, and leaving one withdraws it. The tier comes from the
   // ass_fallback preference, never from this list — picking says WHICH
@@ -1954,7 +1984,7 @@ const remember = (scope: string, key: string, value: string) =>
             class="tsel"
             title="Subtitles"
             aria-label="Subtitles"
-            :value="trk.subKey"
+            :value="subtitlePick"
             :options="subtitleOptions"
             :disabled="frozen"
             @change="chooseSubtitle(($event.target as HTMLSelectElement).value)"

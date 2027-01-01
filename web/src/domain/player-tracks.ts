@@ -1,5 +1,7 @@
 import type { PlaybackStreams } from '../api/generated/model/playbackStreams.ts'
 import type { TrackListing } from '../api/generated/model/trackListing.ts'
+import { forcedSubtitle } from './subtitles.ts'
+import { FORCED_ONLY, NO_SUBTITLES } from './tracks.ts'
 
 /// The shapes the pickers show. Structural rather than imported: the hub sends
 /// these inside a source's streams, and this only ever lists them.
@@ -21,8 +23,13 @@ export type VideoChoice = {
 /// the audio picker showing a track the verdict says is not being served.
 export type Tracks = {
   subs: TrackListing[]
-  /// The chosen subtitle's id as a string, `''` for none. A string because it
-  /// is a `<select>` value, and the empty option has to mean something.
+  /// What the viewer chose: a track's id as a string, `FORCED_ONLY`, or
+  /// `NO_SUBTITLES`; null until something has. A string because it is a
+  /// `<select>` value.
+  subPick: string | null
+  /// The id of the track that is SHOWING, `''` for none. Never set on its own:
+  /// it follows from the pick, the audio and the list, so a forced track cannot
+  /// outlive the audio it belongs to.
   subKey: string
   audioList: AudioChoice[]
   audio: number
@@ -47,10 +54,12 @@ export type Tracks = {
 export type CarriedTracks = {
   audio: number
   video: number
-  /// '' carries "none showing", which is as much a state as any track: a
-  /// viewer who turned subtitles off mid-film must not get them back because
-  /// the wishlist would have picked some.
-  subKey: string
+  /// The PICK, not the track it led to. Off is as much a choice as any track:
+  /// a viewer who turned subtitles off mid-film must not get them back because
+  /// the wishlist would have picked some, and a forced track showing under it
+  /// must not come back as a track they asked for. Null when nothing had been
+  /// chosen yet, which leaves the preferences to decide.
+  subPick: string | null
   embeddedSub?: number
   sourceFingerprint?: string
 }
@@ -71,6 +80,7 @@ export type TrackEvent =
 export function initialTracks(streams: PlaybackStreams | null): Tracks {
   return {
     subs: [],
+    subPick: null,
     subKey: '',
     audioList: [],
     audio: 0,
@@ -82,7 +92,26 @@ export function initialTracks(streams: PlaybackStreams | null): Tracks {
   }
 }
 
+/// The forced track Off would show with the audio that is playing.
+export function forcedFor(s: Tracks): TrackListing | null {
+  return forcedSubtitle(s.subs, s.audioList[s.audio]?.language)
+}
+
+function showing(s: Tracks): string {
+  if (s.subPick === null || s.subPick === NO_SUBTITLES) return ''
+  if (s.subPick !== FORCED_ONLY) return s.subPick
+  return String(forcedFor(s)?.id ?? '')
+}
+
 export function tracks(s: Tracks, e: TrackEvent): Tracks {
+  const next = step(s, e)
+  const subKey = showing(next)
+  // A different track has its own tap; whatever the last one concluded about
+  // the tap does not carry over.
+  return subKey === next.subKey ? next : { ...next, subKey, vttFallback: false }
+}
+
+function step(s: Tracks, e: TrackEvent): Tracks {
   switch (e.type) {
     case 'lists-arrived':
       return { ...s, audioList: e.audioList, videoList: e.videoList }
@@ -91,10 +120,8 @@ export function tracks(s: Tracks, e: TrackEvent): Tracks {
     case 'subtitles-arrived':
       return { ...s, subs: e.subs }
     case 'subtitle-chosen':
-      if (e.onlyIfUnset && s.subKey) return s
-      // A different track has its own tap; whatever the last one concluded
-      // about the tap does not carry over.
-      return { ...s, subKey: e.key, vttFallback: false }
+      if (e.onlyIfUnset && s.subPick !== null) return s
+      return { ...s, subPick: e.key }
     case 'tracks-chosen':
       return { ...s, audio: e.audio, video: e.video }
     case 'streams-known':

@@ -29,14 +29,11 @@ test.beforeAll(() => {
 })
 test.afterAll(() => rmSync(work, { recursive: true, force: true }))
 
-for (const [order, selected, fallback] of [
-  ['forced,sdh,regular', '1', '3'],
-  ['regular,forced,sdh', '2', '1'],
-  ['sdh,regular,forced', '3', '2'],
+for (const { type, selected, fallback } of [
+  { type: 'Regular', selected: '2', fallback: '3' },
+  { type: 'SDH', selected: '3', fallback: '2' },
 ]) {
-  test(`saved ${order} order controls playback, fallback and manual choices`, async ({
-    page,
-  }, testInfo) => {
+  test(`${type} subtitles: mode, fallback and manual choices`, async ({ page }, testInfo) => {
     const errors: string[] = []
     page.on('pageerror', (error) => errors.push(error.message))
     const token = `fixture.${Buffer.from(JSON.stringify({ username: 'fixture', admin: false })).toString('base64url')}.fixture`
@@ -65,7 +62,14 @@ for (const [order, selected, fallback] of [
       source_id: 1,
       collection_item_id: 'physical',
       media_entry_id: 'physical',
-      streams: { audio: [], video: [{ codec: 'h264', width: 160, height: 90 }], subtitles: [] },
+      streams: {
+        audio: [
+          { codec: 'aac', channels: 2, language: 'en' },
+          { codec: 'aac', channels: 2, language: 'ja' },
+        ],
+        video: [{ codec: 'h264', width: 160, height: 90 }],
+        subtitles: [],
+      },
     }
     let starts = 0
     await page.route('**/api/v1/**', async (route) => {
@@ -140,42 +144,38 @@ for (const [order, selected, fallback] of [
     })
 
     await page.goto('/app/settings')
-    const list = page.getByRole('list', { name: 'Subtitle types, in order' })
-    const positions = ['regular', 'sdh', 'forced']
-    for (const [target, kind] of order!.split(',').entries()) {
-      let at = positions.indexOf(kind)
-      while (at > target) {
-        await list.getByRole('listitem').nth(at).press('ArrowUp')
-        positions.splice(at - 1, 0, positions.splice(at, 1)[0]!)
-        at--
-      }
-    }
-    await expect.poll(() => prefs.find((pref) => pref.key === 'subs.kind')?.value).toBe(order)
+    const types = page.getByRole('group', { name: 'Preferred subtitle type' })
+    const modes = page.getByRole('group', { name: 'subtitles', exact: true }).first()
+    const saved = (key: string) => prefs.find((pref) => pref.key === key)?.value
+    // Off, with forced lines, until turned on.
+    await expect(modes.getByRole('button', { name: 'Off, forced only' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    )
+    await modes.getByRole('button', { name: 'On', exact: true }).click()
+    await expect.poll(() => saved('subs.mode.movies')).toBe('on')
+    await types.getByRole('button', { name: type }).click()
+    await expect.poll(() => saved('subs.kind')).toBe(type.toLowerCase())
     await page.reload()
-    const labels = { regular: 'Regular', sdh: 'SDH', forced: 'Forced' }
-    for (const [at, kind] of order!.split(',').entries()) {
-      await expect(list.getByRole('listitem').nth(at)).toHaveAttribute(
-        'aria-label',
-        new RegExp(`^${labels[kind as keyof typeof labels]},`),
-      )
-    }
-    await page
-      .locator('section')
-      .filter({ has: list })
-      .screenshot({ path: testInfo.outputPath(`subtitle-${selected}.png`) })
+    await expect(types.getByRole('button', { name: type })).toHaveAttribute('aria-pressed', 'true')
+    await page.screenshot({
+      path: testInfo.outputPath(`subtitle-settings-${type}.png`),
+      fullPage: true,
+    })
 
     await page.goto('/app/library/films/item/film/play')
     const picker = page.getByLabel('Subtitles', { exact: true })
-    await expect(picker).toHaveValue(selected!)
-    await expect(picker.locator('option')).toHaveCount(4)
+    await expect(picker).toHaveValue(selected)
+    // Three tracks, off with its forced lines, and none.
+    await expect(picker.locator('option')).toHaveCount(5)
     available = tracks.filter((track) => String(track.id) !== selected)
     await page.reload()
-    await expect(picker).toHaveValue(fallback!)
+    await expect(picker).toHaveValue(fallback)
     available = tracks
     await page.reload()
-    await expect(picker).toHaveValue(selected!)
+    await expect(picker).toHaveValue(selected)
     await page.locator('.videobox').hover()
-    const manual = selected === '1' ? '2' : '1'
+    const manual = '1'
     await picker.selectOption(manual)
     await expect(picker).toHaveValue(manual)
     await expect
@@ -192,7 +192,43 @@ for (const [order, selected, fallback] of [
     // If the remembered track disappears, the ordered preference takes over.
     available = tracks.filter((track) => String(track.id) !== manual)
     await page.reload()
-    await expect(picker).toHaveValue(selected!)
+    await expect(picker).toHaveValue(selected)
+
+    // Off keeps the forced lines for this audio; None does not.
+    available = tracks
+    prefs = prefs.filter((pref) => pref.scope === '')
+    await page.goto('/app/settings')
+    await modes.getByRole('button', { name: 'Off, forced only' }).click()
+    await expect.poll(() => saved('subs.mode.movies')).toBe('forced')
+    expect(saved('subs.movies')).toBe('en')
+    const vtt: string[] = []
+    page.on('request', (request) => {
+      if (request.url().includes('.vtt')) vtt.push(new URL(request.url()).pathname)
+    })
+    await page.goto('/app/library/films/item/film/play')
+    await expect(picker).toHaveValue('')
+    await expect(picker.locator('option').first()).toHaveText('Off · forced only (en)')
+    await expect.poll(() => vtt.some((path) => path.endsWith('/1.vtt'))).toBe(true)
+    await expect
+      .poll(() =>
+        page
+          .locator('video')
+          .evaluate((video: HTMLVideoElement) =>
+            [...video.textTracks].some((track) => track.mode === 'showing' && track.cues?.length),
+          ),
+      )
+      .toBe(true)
+    await page.locator('.videobox').hover()
+    await page.locator('.videobox').screenshot({ path: testInfo.outputPath(`off-${type}.png`) })
+    await picker.selectOption('none')
+    await expect(page.locator('video track')).toHaveCount(0)
+    await expect
+      .poll(() => prefs.find((pref) => pref.scope === 'film' && pref.key === 'subs.mode')?.value)
+      .toBe('none')
+    expect(prefs.find((pref) => pref.scope === 'film' && pref.key === 'subs')?.value).toBe('off')
+    await page.reload()
+    await expect(picker).toHaveValue('none')
+    await expect(page.locator('video track')).toHaveCount(0)
     expect(errors).toEqual([])
   })
 }

@@ -8,6 +8,7 @@
 /// says.
 
 import type { Preference } from '../api/generated/model/preference.ts'
+import { subtitleMode, SUBTITLE_MODE } from './prefs.ts'
 import type { SourcePreferenceScope } from './source.ts'
 
 export type AudioStream = { language?: string | null }
@@ -16,10 +17,17 @@ export type Resolved = {
   audioTrack: number
   /// The ordered language wishlist; `[]` leaves subtitles off.
   subs: string[]
+  /// What "no track chosen" means here: forced lines still show, or nothing.
+  whenOff: typeof FORCED_ONLY | typeof NO_SUBTITLES
   /// This item's exact remembered track, honoured only if it is still in the
   /// list the hub returned.
   subTrack: number | null
 }
+
+/// The two subtitle picks that name no track, as the player's selector spells
+/// them. Off is the empty one: it shows the forced track for the audio, if any.
+export const FORCED_ONLY = ''
+export const NO_SUBTITLES = 'none'
 
 /// A tag's language, in its shortest spelling and without region or script.
 function primary(tag: string): string {
@@ -89,15 +97,28 @@ export function resolveTracks(
     }
   }
 
-  // Subtitles: the memory ('off' | 'any' | a language), else the per-type list.
+  // Subtitles: the memory ('off' | 'any' | a language), else the media type's
+  // mode over its language list. A title's own mode only says which kind of
+  // off its 'off' is: spelled separately, because a client that does not know
+  // it would read a `subs` of "none" as Norwegian.
   const remembers = shared('subs')
+  const languages = list(get('', `subs.${mediaType}`))
+  const standing = subtitleMode(get('', `${SUBTITLE_MODE}.${mediaType}`), languages)
   const subs =
-    remembers === 'off' ? [] : remembers ? [remembers] : list(get('', `subs.${mediaType}`))
+    remembers === 'off' ? [] : remembers ? [remembers] : standing === 'on' ? languages : []
+  // A language the title remembers and this item lacks is no kind of off, so
+  // what happens then is the standing mode's to say.
+  const none = remembers === 'off' ? get(seriesId, SUBTITLE_MODE) === 'none' : standing === 'none'
   // Top precedence (subtitle unification): THIS item's exact track id — the
   // only spelling that can name a specific downloaded or OCR row.
   const exactSub = sourceScope === null ? undefined : get(sourceScope, 'subs.track')
   const subTrack = exactSub && /^-?\d+$/.test(exactSub) ? Number(exactSub) : null
-  return { audioTrack: audioTrack ?? 0, subs, subTrack }
+  return {
+    audioTrack: audioTrack ?? 0,
+    subs,
+    whenOff: none ? NO_SUBTITLES : FORCED_ONLY,
+    subTrack,
+  }
 }
 
 /// One uniform label across origins; delivery adds the honest suffix — a burn

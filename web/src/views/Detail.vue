@@ -52,6 +52,7 @@ import { useLibraries } from '../composables/catalogue.ts'
 import { notify } from '../composables/notices.ts'
 import { loadMask } from '../api/capabilities.ts'
 import { maskSummary } from '../domain/capability-mask.ts'
+import { SUBTITLE_MODE } from '../domain/prefs.ts'
 import { sentence } from '../domain/refusal.ts'
 import { saveAs } from '../api/download.ts'
 import { itemName } from '../domain/titles.ts'
@@ -296,11 +297,12 @@ const subLanguages = computed(() =>
     .filter(Boolean),
 )
 const titleScope = computed(() => item.value?.parent_id ?? item.value?.id ?? '')
-const titleChoice = computed(
-  () =>
-    prefs.query.data.value?.prefs.find((p) => p.scope === titleScope.value && p.key === 'subs')
-      ?.value ?? '',
-)
+const titleChoice = computed(() => {
+  const chosen = (key: string) =>
+    prefs.query.data.value?.prefs.find((p) => p.scope === titleScope.value && p.key === key)?.value
+  const subs = chosen('subs') ?? ''
+  return subs === 'off' && chosen(SUBTITLE_MODE) === 'none' ? 'none' : subs
+})
 /// The file's own frame rate, for the drift warning on a candidate.
 const fileFps = computed(() => {
   const fps = subtitleWork.value?.parts[0]?.streams?.video?.[0]?.fps

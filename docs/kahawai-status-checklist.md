@@ -822,13 +822,19 @@ audio/video byte separation for manual playback testing; see
       resolves via the stored original_language) and subtitles; explicit
       in-player changes are remembered per series/movie. Resolution is
       client-side: item track id (subs.track, unification) > series
-      memory > per-type settings > track 0 / no subs. The account's
-      subtitle-type order (`subs.kind`) ranks regular, SDH and forced
-      tracks within each preferred language, falling back when a type is absent.
-      All three types remain in the reorderable list; the default order is
-      regular, SDH, forced. Remembered manual tracks and restart recovery take
-      precedence. Clients apply this account preference locally; the previous
-      `web.subs.kind` key remains readable until a shared value is saved.
+      memory > per-type settings > track 0 / no subs. Subtitles have a
+      mode per media type (`subs.mode.<type>`: `on`, `forced`, `none`),
+      apart from the language list: `on` tries the languages, `forced`
+      (the default) is off with forced lines, `none` shows nothing.
+      Whenever no track is chosen and the mode is not `none`, the web
+      client shows the client-rendered forced track in the language of
+      the audio being played, and follows an audio switch; an unknown
+      language matches nothing and a burn-in is never started for it. A
+      title's own off is `subs=off`, plus `subs.mode=none` when forced
+      lines are unwanted too. The account's subtitle type (`subs.kind`:
+      `regular` or `sdh`) is tried first within each language, then the
+      other, then forced. Remembered manual tracks and restart recovery
+      take precedence. Clients apply these preferences locally.
 - [x] HUB-34 Retrieval efficiency ladder: cache/sidecar → live session tap →
       mediahost sparse/sequential extraction → hub lease, cached at-most-once
       — fonts included: declared attachment ranges serve via exact lease

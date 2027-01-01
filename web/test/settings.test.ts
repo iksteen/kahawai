@@ -173,67 +173,99 @@ describe('the bandwidth ceiling', () => {
   })
 })
 
-describe('subtitle type order', () => {
-  const list = (wrapper: Awaited<ReturnType<typeof open>>) =>
-    wrapper.get('[aria-label="Subtitle types, in order"]')
-  const names = (wrapper: Awaited<ReturnType<typeof open>>) =>
-    list(wrapper)
-      .findAll('li')
-      .map((row) => row.attributes('aria-label')?.split(',')[0])
+describe('the preferred subtitle type', () => {
+  const choice = (wrapper: Awaited<ReturnType<typeof open>>, label: string) =>
+    wrapper
+      .get('[aria-label="Preferred subtitle type"]')
+      .findAll('button')
+      .find((button) => button.text() === label)!
+  const pressed = (wrapper: Awaited<ReturnType<typeof open>>) =>
+    wrapper
+      .get('[aria-label="Preferred subtitle type"]')
+      .findAll('button')
+      .filter((button) => button.attributes('aria-pressed') === 'true')
+      .map((button) => button.text())
 
-  test('defaults to regular, SDH, forced and saves the reordered list', async () => {
+  test('is regular until SDH is chosen, and forced is not on offer', async () => {
     const wrapper = await open()
-    expect(names(wrapper)).toEqual(['Regular', 'SDH', 'Forced'])
-    expect(list(wrapper).findAll('button')).toHaveLength(0)
-    await list(wrapper).findAll('li')[1]!.trigger('keydown', { key: 'ArrowUp' })
+    expect(pressed(wrapper)).toEqual(['Regular'])
+    expect(wrapper.get('[aria-label="Preferred subtitle type"]').findAll('button')).toHaveLength(2)
+    await choice(wrapper, 'SDH').trigger('click')
     await flushPromises()
-    expect(names(wrapper)).toEqual(['SDH', 'Regular', 'Forced'])
+    expect(pressed(wrapper)).toEqual(['SDH'])
     expect(putPref).toHaveBeenCalledWith({
       scope: '',
       key: 'subs.kind',
-      value: 'sdh,regular,forced',
+      value: 'sdh',
     })
   })
 
-  test('restores a saved order, including a legacy single-type preference', async () => {
-    vi.mocked(getPrefs).mockResolvedValue(prefs({ 'subs.kind': 'forced,sdh,regular' }) as never)
-    expect(names(await open())).toEqual(['Forced', 'SDH', 'Regular'])
+  test('shows what is saved', async () => {
     vi.mocked(getPrefs).mockResolvedValue(prefs({ 'subs.kind': 'sdh' }) as never)
-    expect(names(await open())).toEqual(['SDH', 'Regular', 'Forced'])
+    expect(pressed(await open())).toEqual(['SDH'])
   })
 
-  test('reads an older preference but saves changes under the shared key', async () => {
-    vi.mocked(getPrefs).mockResolvedValue(prefs({ 'web.subs.kind': 'sdh,forced,regular' }) as never)
-    const wrapper = await open()
-    expect(names(wrapper)).toEqual(['SDH', 'Forced', 'Regular'])
-    expect(wrapper.text()).not.toContain('Web subtitles')
-    await list(wrapper).findAll('li')[1]!.trigger('keydown', { key: 'ArrowUp' })
-    await flushPromises()
-    expect(putPref).toHaveBeenCalledWith({
-      scope: '',
-      key: 'subs.kind',
-      value: 'forced,sdh,regular',
-    })
-    expect(putPref).not.toHaveBeenCalledWith(expect.objectContaining({ key: 'web.subs.kind' }))
-  })
-
-  test.each([
-    ['regular,forced,sdh', ['Regular', 'Forced', 'SDH']],
-    ['', ['Regular', 'SDH', 'Forced']],
-  ])('the shared value %s overrides the legacy preference', async (value, expected) => {
-    vi.mocked(getPrefs).mockResolvedValue(
-      prefs({ 'web.subs.kind': 'forced', 'subs.kind': value as string }) as never,
-    )
-    expect(names(await open())).toEqual(expected)
-  })
-
-  test('a failed save restores the confirmed order', async () => {
-    vi.mocked(getPrefs).mockResolvedValue(prefs({ 'subs.kind': 'forced,regular,sdh' }) as never)
+  test('a failed save puts the confirmed one back', async () => {
     vi.mocked(putPref).mockRejectedValue(new ApiError(500, 'nope'))
     const wrapper = await open()
-    await list(wrapper).findAll('li')[1]!.trigger('keydown', { key: 'ArrowUp' })
+    await choice(wrapper, 'SDH').trigger('click')
     await flushPromises()
-    expect(names(wrapper)).toEqual(['Forced', 'Regular', 'SDH'])
+    expect(pressed(wrapper)).toEqual(['Regular'])
+    expect(notice.value).toContain('Could not save')
+  })
+})
+
+describe('whether subtitles open at all', () => {
+  const group = (wrapper: Awaited<ReturnType<typeof open>>, type: string) =>
+    wrapper.get(`[aria-labelledby="subs-mode-${type}"]`)
+  const button = (wrapper: Awaited<ReturnType<typeof open>>, type: string, label: string) =>
+    group(wrapper, type)
+      .findAll('button')
+      .find((b) => b.text() === label)!
+  const pressed = (wrapper: Awaited<ReturnType<typeof open>>, type: string) =>
+    group(wrapper, type)
+      .findAll('button')
+      .filter((b) => b.attributes('aria-pressed') === 'true')
+      .map((b) => b.text())
+
+  test('is off, with forced lines, until turned on', async () => {
+    vi.mocked(getPrefs).mockResolvedValue(prefs({ 'subs.anime': 'en' }) as never)
+    const wrapper = await open()
+    expect(pressed(wrapper, 'anime')).toEqual(['Off, forced only'])
+    expect(pressed(wrapper, 'movies')).toEqual(['Off, forced only'])
+    // On needs something to turn on.
+    expect(button(wrapper, 'movies', 'On').attributes('disabled')).toBeDefined()
+    expect(button(wrapper, 'anime', 'On').attributes('disabled')).toBeUndefined()
+  })
+
+  test('is saved for that media type alone, and leaves the languages', async () => {
+    vi.mocked(getPrefs).mockResolvedValue(
+      prefs({ 'subs.anime': 'en', 'subs.mode.anime': 'on', 'subs.movies': 'en,nl' }) as never,
+    )
+    const wrapper = await open()
+    await button(wrapper, 'movies', 'None').trigger('click')
+    await flushPromises()
+    expect(putPref).toHaveBeenCalledExactlyOnceWith({
+      scope: '',
+      key: 'subs.mode.movies',
+      value: 'none',
+    })
+    expect(pressed(wrapper, 'movies')).toEqual(['None'])
+    expect(pressed(wrapper, 'anime')).toEqual(['On'])
+    expect(wrapper.get('[aria-label="Subtitle languages for movies, in order"]').text()).toContain(
+      'nl',
+    )
+  })
+
+  test('a failed save puts it back', async () => {
+    vi.mocked(getPrefs).mockResolvedValue(
+      prefs({ 'subs.movies': 'en', 'subs.mode.movies': 'on' }) as never,
+    )
+    vi.mocked(putPref).mockRejectedValue(new ApiError(500, 'nope'))
+    const wrapper = await open()
+    await button(wrapper, 'movies', 'None').trigger('click')
+    await flushPromises()
+    expect(pressed(wrapper, 'movies')).toEqual(['On'])
     expect(notice.value).toContain('Could not save')
   })
 })
@@ -442,7 +474,7 @@ describe('the add box', () => {
     // The label, the empty note and the add box are one row whether or not
     // there is anything in it.
     const wrapper = await open()
-    const empty = wrapper.findAll('span').find((s) => s.text() === 'no subtitles')!
+    const empty = wrapper.findAll('span').find((s) => s.text() === 'no languages yet')!
     expect(empty.classes()).toContain('flex-[1_1_240px]')
   })
 

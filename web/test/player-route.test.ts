@@ -273,7 +273,7 @@ describe('opening the player', () => {
     wrapper.findComponent(Picture).vm.$emit('restart', 'canonical', session('recovered'), 470512, {
       audio: 0,
       video: 0,
-      subKey: '',
+      subPick: '',
     })
     await flushPromises()
     expect(api.endSession).not.toHaveBeenCalledWith('recovered', expect.anything())
@@ -519,7 +519,7 @@ describe('a session nobody will play', () => {
     picture.vm.$emit('restart', 'somewhere-else', session('s9'), 1000, {
       audio: 0,
       video: 0,
-      subKey: '',
+      subPick: '',
     })
     await flushPromises()
     expect(api.endSession).toHaveBeenCalledWith('s9', { keepalive: true })
@@ -549,7 +549,7 @@ describe('a session nobody will play', () => {
     picture.vm.$emit('restart', 'heat', session('s2'), 1000, {
       audio: 0,
       video: 0,
-      subKey: '',
+      subPick: '',
     })
     // No flush: unmount before the watcher's job can run.
     wrapper.unmount()
@@ -592,7 +592,7 @@ describe('fullscreen across sessions', () => {
         picture.vm.$emit('restart', 'heat', session('s2'), 1000, {
           audio: 0,
           video: 0,
-          subKey: '',
+          subPick: '',
         })
       }
       await flushPromises()
@@ -619,7 +619,7 @@ describe('refreshing the physical source after recovery', () => {
   const choice = {
     audio: 1,
     video: 1,
-    subKey: '10',
+    subPick: '10',
     embeddedSub: 3,
     sourceFingerprint: 'physical-version-1',
   }

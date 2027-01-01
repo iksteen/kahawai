@@ -66,28 +66,51 @@ export function stored(items: string[]): string {
 }
 
 export const SUBTITLE_KIND = 'subs.kind'
-/// Read the previously deployed name until the shared preference is saved.
-export const LEGACY_WEB_SUBTITLE_KIND = 'web.subs.kind'
+/// The two ways to subtitle a whole programme, and so the two a viewer can
+/// prefer. Forced is not a third: it holds only the lines the audio does not
+/// carry, which is what the MODE below decides about.
 export const SUBTITLE_KINDS = [
   { value: 'regular', label: 'Regular', note: 'Full dialogue without sound descriptions.' },
   { value: 'sdh', label: 'SDH', note: 'Dialogue plus descriptions of sounds and speakers.' },
+] as const
+export type PreferredSubtitleKind = (typeof SUBTITLE_KINDS)[number]['value']
+export type SubtitleKind = PreferredSubtitleKind | 'forced'
+
+export const preferredSubtitleKind = (stored?: string): PreferredSubtitleKind =>
+  stored === 'sdh' ? 'sdh' : 'regular'
+
+/// The order a language wish tries the types in: the preferred one, the other,
+/// and forced as the last reading it accepts.
+export function subtitleKindOrder(stored?: string): SubtitleKind[] {
+  return preferredSubtitleKind(stored) === 'sdh'
+    ? ['sdh', 'regular', 'forced']
+    : ['regular', 'sdh', 'forced']
+}
+
+/// What a title opens with when nothing about it has been chosen. Stored for
+/// each media type as `subs.mode.<type>`, next to the languages in
+/// `subs.<type>`, so turning subtitles off does not mean forgetting them.
+export const SUBTITLE_MODE = 'subs.mode'
+export const SUBTITLE_MODES = [
+  {
+    value: 'on',
+    label: 'On',
+    note: 'Subtitles in the first of your languages the file has.',
+  },
   {
     value: 'forced',
-    label: 'Forced',
-    note: 'Only foreign dialogue, signs and other selected lines.',
+    label: 'Off, forced only',
+    note: 'Only the lines the audio leaves untranslated, such as foreign dialogue and signs, when the file has them in the language you are listening to.',
   },
+  { value: 'none', label: 'None', note: 'Nothing at all, not even forced lines.' },
 ] as const
-export type SubtitleKind = (typeof SUBTITLE_KINDS)[number]['value']
+export type SubtitleMode = (typeof SUBTITLE_MODES)[number]['value']
 
-/// Always a complete order. A legacy single-type value becomes the first
-/// preference; missing, duplicate and unknown entries cannot remove fallbacks.
-export function subtitleKindOrder(value = ''): SubtitleKind[] {
-  const all = SUBTITLE_KINDS.map((kind) => kind.value)
-  const parsed = value
-    .split(',')
-    .map((kind) => kind.trim())
-    .filter((kind): kind is SubtitleKind => (all as string[]).includes(kind))
-  return [...new Set([...parsed, ...all])]
+/// Off with forced lines unless something else was chosen. With no language, On
+/// has nothing to turn on.
+export function subtitleMode(stored: string | undefined, languages: string[]): SubtitleMode {
+  if (stored === 'none') return 'none'
+  return stored === 'on' && languages.length > 0 ? 'on' : 'forced'
 }
 
 /// HUB-32: what to do with a styled subtitle track this client cannot render

@@ -4,8 +4,8 @@ import type { PlaybackStreams } from '../src/api/generated/model/playbackStreams
 import type { TrackListing } from '../src/api/generated/model/trackListing.ts'
 
 const run = (...events: TrackEvent[]) => events.reduce(tracks, initialTracks(null))
-const sub = (id: number) =>
-  ({ id, delivery: 'text', format: 'srt', origin: 'embedded' }) as TrackListing
+const sub = (id: number, over: Partial<TrackListing> = {}) =>
+  ({ id, delivery: 'text', format: 'srt', origin: 'embedded', ...over }) as TrackListing
 
 test('the opening choice does not override one the viewer made', () => {
   // The lists and the remembered pick arrive on separate round trips; if the
@@ -28,8 +28,80 @@ test('changing track forgets what the last tap concluded', () => {
 test('turning subtitles off is a choice, not an absence', () => {
   const off = run({ type: 'subtitle-chosen', key: '3' }, { type: 'subtitle-chosen', key: '' })
   expect(off.subKey).toBe('')
-  // And `onlyIfUnset` may then set one again — off is unset for that purpose.
-  expect(tracks(off, { type: 'subtitle-chosen', key: '7', onlyIfUnset: true }).subKey).toBe('7')
+  // So the opening choice may not override it either.
+  expect(tracks(off, { type: 'subtitle-chosen', key: '7', onlyIfUnset: true }).subKey).toBe('')
+})
+
+/// Akira's shape: two dubs, a full English track and an English forced one.
+const dubbed = () =>
+  run(
+    {
+      type: 'lists-arrived',
+      audioList: [
+        { codec: 'aac', channels: 2, language: 'ja' },
+        { codec: 'aac', channels: 2, language: 'en' },
+      ],
+      videoList: [],
+    },
+    { type: 'audio-known', audio: 1 },
+    {
+      type: 'subtitles-arrived',
+      subs: [sub(1, { language: 'en' }), sub(2, { language: 'en', forced: true })],
+    },
+  )
+
+test('off shows the forced track for the audio, and follows the audio', () => {
+  const off = tracks(dubbed(), { type: 'subtitle-chosen', key: '' })
+  expect(off.subKey).toBe('2')
+  // Nobody translated the Japanese dialogue: signs alone would be odd.
+  const japanese = tracks(off, { type: 'tracks-chosen', audio: 0, video: 0 })
+  expect(japanese.subKey).toBe('')
+  expect(tracks(japanese, { type: 'tracks-chosen', audio: 1, video: 0 }).subKey).toBe('2')
+  // The pick stayed "off" throughout; the track was never what was chosen.
+  expect(japanese.subPick).toBe('')
+})
+
+test('none shows nothing, whatever the audio', () => {
+  const none = tracks(dubbed(), { type: 'subtitle-chosen', key: 'none' })
+  expect(none.subKey).toBe('')
+  expect(tracks(none, { type: 'tracks-chosen', audio: 0, video: 0 }).subKey).toBe('')
+})
+
+test('a track chosen by hand stays when the audio changes', () => {
+  const picked = tracks(dubbed(), { type: 'subtitle-chosen', key: '1' })
+  expect(tracks(picked, { type: 'tracks-chosen', audio: 0, video: 0 }).subKey).toBe('1')
+  // Including the forced one, once it is the viewer's own pick.
+  const forced = tracks(dubbed(), { type: 'subtitle-chosen', key: '2' })
+  expect(tracks(forced, { type: 'tracks-chosen', audio: 0, video: 0 }).subKey).toBe('2')
+})
+
+test('nothing shows before anything has been decided', () => {
+  // Otherwise a forced track flashes up ahead of the preference that wins.
+  expect(dubbed().subKey).toBe('')
+})
+
+test('a forced track that arrives by an audio switch gets its own tap', () => {
+  const fell = run(
+    {
+      type: 'lists-arrived',
+      audioList: [
+        { codec: 'aac', channels: 2, language: 'ja' },
+        { codec: 'aac', channels: 2, language: 'en' },
+      ],
+      videoList: [],
+    },
+    {
+      type: 'subtitles-arrived',
+      subs: [sub(2, { language: 'en', forced: true }), sub(3, { language: 'ja', forced: true })],
+    },
+    { type: 'subtitle-chosen', key: '' },
+    { type: 'tap-empty' },
+  )
+  expect(fell).toMatchObject({ subKey: '3', vttFallback: true })
+  expect(tracks(fell, { type: 'tracks-chosen', audio: 1, video: 0 })).toMatchObject({
+    subKey: '2',
+    vttFallback: false,
+  })
 })
 
 test('a run moving bumps the epoch and touches nothing else', () => {

@@ -16,10 +16,12 @@ import {
   assLadder,
   bandwidthValue,
   ORIGINAL,
-  LEGACY_WEB_SUBTITLE_KIND,
   stored,
   SUBTITLE_KINDS,
-  subtitleKindOrder,
+  preferredSubtitleKind,
+  subtitleMode,
+  SUBTITLE_MODE,
+  SUBTITLE_MODES,
   suggestions,
   validToken,
   SUBTITLE_KIND,
@@ -148,13 +150,14 @@ async function saveBandwidth(typed: string) {
   bandwidth.value = values.value['bandwidth_kbps'] ?? ''
 }
 
-const subtitleKinds = computed(() =>
-  subtitleKindOrder(values.value[SUBTITLE_KIND] ?? values.value[LEGACY_WEB_SUBTITLE_KIND]),
-)
-function moveSubtitleKind(from: number, to: number) {
-  const next = moved(subtitleKinds.value, from, to)
-  if (next) void save(SUBTITLE_KIND, stored(next))
-}
+/// Which kind of full subtitles to prefer.
+const preferredKind = computed(() => preferredSubtitleKind(values.value[SUBTITLE_KIND]))
+
+/// What titles of one media type open with, until one is chosen for a title.
+const modeFor = (mediaType: string) =>
+  subtitleMode(values.value[`${SUBTITLE_MODE}.${mediaType}`], listFor('subs', mediaType))
+const modeNote = (mediaType: string) =>
+  SUBTITLE_MODES.find((mode) => mode.value === modeFor(mediaType))!.note
 
 const ladder = computed(() => assLadder(values.value['ass_order'] ?? ''))
 function moveRung(from: number, to: number) {
@@ -420,18 +423,30 @@ async function disconnect() {
       <section class="flex flex-col gap-3 rounded-md border border-line bg-surface px-4 py-3.5">
         <span class="text-[12.5px] font-[600]">Subtitles</span>
         <p class="m-0 max-w-[560px] text-[12.5px] text-dim">
-          For each preferred language, try subtitle types in this order. If a type is unavailable,
-          try the next one. Drag to reorder, or use the arrow keys on a row. A track you choose
-          manually for a title takes precedence.
+          Which kind to pick when a file has both in your language. If it only has the other, you
+          get that one. A track you choose manually for a title takes precedence.
         </p>
-        <Ordered
-          :items="subtitleKinds"
-          fixed
-          label="Subtitle types, in order"
-          :display="(kind) => SUBTITLE_KINDS.find((item) => item.value === kind)!.label"
-          :note="(kind) => SUBTITLE_KINDS.find((item) => item.value === kind)!.note"
-          @move="moveSubtitleKind"
-        />
+        <span class="flex flex-wrap gap-1.5" role="group" aria-label="Preferred subtitle type">
+          <button
+            v-for="kind in SUBTITLE_KINDS"
+            :key="kind.value"
+            class="inline-flex min-h-7 cursor-pointer items-center rounded border px-[11px] py-1 font-mono text-[12px] tracking-[0.02em]"
+            :class="
+              preferredKind === kind.value
+                ? 'border-teal bg-teal font-[600] text-bg'
+                : 'border-dim bg-surface text-text hover:border-prose hover:bg-hover'
+            "
+            type="button"
+            :aria-pressed="preferredKind === kind.value"
+            :title="kind.note"
+            @click="save(SUBTITLE_KIND, kind.value)"
+          >
+            {{ kind.label }}
+          </button>
+        </span>
+        <p class="m-0 text-[12px] text-dim">
+          {{ SUBTITLE_KINDS.find((kind) => kind.value === preferredKind)!.note }}
+        </p>
       </section>
 
       <section class="flex flex-col gap-3 rounded-md border border-line bg-surface px-4 py-3.5">
@@ -462,7 +477,8 @@ async function disconnect() {
         <span class="text-[12.5px] font-[600]">Which tracks to start with</span>
         <p class="m-0 mt-2 max-w-[560px] text-[12.5px] text-dim">
           When you open something, the first language in each list that the file actually has is the
-          one that plays. Drag a language to move it, or click it to make it your first choice.
+          one that plays; for subtitles, only while they are on. Drag a language to move it, or
+          click it to make it your first choice.
           <span class="font-mono text-teal">original</span> means whatever language the title was
           made in. Picking a different track while watching only affects that title, and it wins
           over these.
@@ -521,61 +537,107 @@ async function disconnect() {
           </p>
         </template>
 
-        <!-- Label, pills and the way to add one, all on the same line — a
+        <template v-for="kind in ['audio', 'subs'] as const" :key="kind">
+          <template v-if="kind === 'subs'">
+            <!-- Whether subtitles open at all, apart from which languages: the
+             list also filters the subtitle search and says what to turn on. -->
+            <div class="flex flex-wrap items-center gap-x-2.5 gap-y-2">
+              <span
+                :id="`subs-mode-${mediaType}`"
+                class="w-[76px] shrink-0 font-mono text-[12px] text-dim"
+              >
+                subtitles
+              </span>
+              <span
+                class="flex flex-wrap gap-1.5"
+                role="group"
+                :aria-labelledby="`subs-mode-${mediaType}`"
+              >
+                <button
+                  v-for="option in SUBTITLE_MODES"
+                  :key="option.value"
+                  class="inline-flex min-h-7 items-center rounded border px-[11px] py-1 font-mono text-[12px] tracking-[0.02em]"
+                  :class="[
+                    modeFor(mediaType) === option.value
+                      ? 'border-teal bg-teal font-[600] text-bg'
+                      : 'border-dim bg-surface text-text enabled:hover:border-prose enabled:hover:bg-hover',
+                    'enabled:cursor-pointer disabled:cursor-not-allowed disabled:opacity-50',
+                  ]"
+                  type="button"
+                  :disabled="option.value === 'on' && listFor('subs', mediaType).length === 0"
+                  :aria-pressed="modeFor(mediaType) === option.value"
+                  :title="
+                    option.value === 'on' && listFor('subs', mediaType).length === 0
+                      ? 'Add a subtitle language first'
+                      : option.note
+                  "
+                  @click="save(`${SUBTITLE_MODE}.${mediaType}`, option.value)"
+                >
+                  {{ option.label }}
+                </button>
+              </span>
+            </div>
+            <p class="mt-[-2px] ml-[86px] max-w-[480px] text-[12px] text-dim">
+              {{ modeNote(mediaType) }}
+            </p>
+          </template>
+
+          <!-- Label, pills and the way to add one, all on the same line — a
              language is a word, and a dozen of them belong in a row. -->
-        <div
-          v-for="kind in ['audio', 'subs'] as const"
-          :key="kind"
-          class="flex flex-wrap items-center gap-x-2.5 gap-y-2"
-        >
-          <span class="w-[76px] shrink-0 font-mono text-[12px] text-dim">
-            {{ kind === 'audio' ? 'audio' : 'subtitles' }}
-          </span>
-          <span
-            v-if="listFor(kind, mediaType).length === 0"
-            class="flex min-h-[1.6rem] flex-[1_1_240px] items-center text-[12px] text-dim"
-          >
-            no subtitles
-          </span>
-          <!-- The pills take the slack, which is what puts the add box against
+          <div class="flex flex-wrap items-center gap-x-2.5 gap-y-2">
+            <span class="w-[76px] shrink-0 font-mono text-[12px] text-dim">
+              {{ kind === 'audio' ? 'audio' : 'languages' }}
+            </span>
+            <span
+              v-if="listFor(kind, mediaType).length === 0"
+              class="flex min-h-[1.6rem] flex-[1_1_240px] items-center text-[12px] text-dim"
+            >
+              no languages yet
+            </span>
+            <!-- The pills take the slack, which is what puts the add box against
                the right edge of the row rather than against the last pill. -->
-          <Ordered
-            v-else
-            chips
-            class="min-h-[1.6rem] flex-[1_1_240px]"
-            :items="listFor(kind, mediaType)"
-            :label="`${kind === 'audio' ? 'Audio' : 'Subtitle'} languages for ${mediaType}, in order`"
-            :pinned="kind === 'audio' ? [ORIGINAL] : []"
-            @move="(from, to) => move(kind, mediaType, from, to)"
-            @remove="(at) => remove(kind, mediaType, at)"
-            @promote="(at) => promote(kind, mediaType, at)"
-          />
-          <label class="sr-only" :for="`${kind}-${mediaType}`">
-            Add a language for {{ mediaType }}
-          </label>
-          <!-- Dashed, because it is an opening rather than a value. -->
-          <input
-            :id="`${kind}-${mediaType}`"
-            v-model="typing[`${kind}.${mediaType}`]"
-            class="w-[70px] flex-none rounded border border-dashed bg-bg px-2 py-1 font-mono text-[12px]"
-            :class="rejected[`${kind}.${mediaType}`] ? 'border-warn' : 'border-line'"
-            :aria-invalid="rejected[`${kind}.${mediaType}`] || undefined"
-            :list="`langs-${kind}-${mediaType}`"
-            placeholder="add…"
-            @keydown.enter.prevent="add(kind, mediaType)"
-            @blur="typing[`${kind}.${mediaType}`]?.trim() && add(kind, mediaType)"
-          />
-          <datalist :id="`langs-${kind}-${mediaType}`">
-            <option
-              v-for="token in suggestions(listFor(kind, mediaType), kind)"
-              :key="token"
-              :value="token"
+            <Ordered
+              v-else
+              chips
+              class="min-h-[1.6rem] flex-[1_1_240px]"
+              :items="listFor(kind, mediaType)"
+              :label="`${kind === 'audio' ? 'Audio' : 'Subtitle'} languages for ${mediaType}, in order`"
+              :pinned="kind === 'audio' ? [ORIGINAL] : []"
+              @move="(from, to) => move(kind, mediaType, from, to)"
+              @remove="(at) => remove(kind, mediaType, at)"
+              @promote="(at) => promote(kind, mediaType, at)"
             />
-          </datalist>
-          <span v-if="rejected[`${kind}.${mediaType}`]" class="text-[12px] text-warn" role="alert">
-            Two or three letters, like “en” or “nld”.
-          </span>
-        </div>
+            <label class="sr-only" :for="`${kind}-${mediaType}`">
+              Add a language for {{ mediaType }}
+            </label>
+            <!-- Dashed, because it is an opening rather than a value. -->
+            <input
+              :id="`${kind}-${mediaType}`"
+              v-model="typing[`${kind}.${mediaType}`]"
+              class="w-[70px] flex-none rounded border border-dashed bg-bg px-2 py-1 font-mono text-[12px]"
+              :class="rejected[`${kind}.${mediaType}`] ? 'border-warn' : 'border-line'"
+              :aria-invalid="rejected[`${kind}.${mediaType}`] || undefined"
+              :list="`langs-${kind}-${mediaType}`"
+              placeholder="add…"
+              @keydown.enter.prevent="add(kind, mediaType)"
+              @blur="typing[`${kind}.${mediaType}`]?.trim() && add(kind, mediaType)"
+            />
+            <datalist :id="`langs-${kind}-${mediaType}`">
+              <option
+                v-for="token in suggestions(listFor(kind, mediaType), kind)"
+                :key="token"
+                :value="token"
+              />
+            </datalist>
+            <span
+              v-if="rejected[`${kind}.${mediaType}`]"
+              class="text-[12px] text-warn"
+              role="alert"
+            >
+              Two or three letters, like “en” or “nld”.
+            </span>
+          </div>
+        </template>
       </section>
     </div>
     <section aria-labelledby="metadata-credits" class="mt-10">

@@ -10,20 +10,34 @@ import {
   ORIGINAL,
   stored,
   subtitleKindOrder,
+  subtitleMode,
   validToken,
   wishlist,
 } from '../src/domain/prefs.ts'
 
-test('subtitle types default to regular, SDH, forced', () => {
-  for (const value of [undefined, '', 'unknown']) {
+test('the preferred subtitle type comes first and forced always last', () => {
+  for (const value of [undefined, '', 'regular', 'unknown']) {
     expect(subtitleKindOrder(value)).toEqual(['regular', 'sdh', 'forced'])
   }
+  expect(subtitleKindOrder('sdh')).toEqual(['sdh', 'regular', 'forced'])
 })
 
-test('subtitle type order preserves priority and completes missing fallbacks', () => {
-  expect(subtitleKindOrder('forced,sdh,regular')).toEqual(['forced', 'sdh', 'regular'])
-  expect(subtitleKindOrder('sdh')).toEqual(['sdh', 'regular', 'forced'])
-  expect(subtitleKindOrder(' forced,unknown,forced ')).toEqual(['forced', 'regular', 'sdh'])
+describe('the subtitle mode', () => {
+  test('is what was stored', () => {
+    expect(subtitleMode('on', ['en'])).toBe('on')
+    expect(subtitleMode('forced', ['en'])).toBe('forced')
+    expect(subtitleMode('none', ['en'])).toBe('none')
+  })
+
+  test('and unset is off, with forced lines', () => {
+    expect(subtitleMode(undefined, ['en'])).toBe('forced')
+    expect(subtitleMode('nonsense', ['en'])).toBe('forced')
+  })
+
+  test('and on without a language has nothing to turn on', () => {
+    expect(subtitleMode('on', [])).toBe('forced')
+    expect(subtitleMode('none', [])).toBe('none')
+  })
 })
 
 describe('a language token', () => {

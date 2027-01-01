@@ -355,7 +355,10 @@ describe('a standing choice for this title', () => {
   })
 
   test('and "off" is a choice too', async () => {
-    expect((await panel({ titleChoice: 'off' })).text()).toContain('no subtitles for this title')
+    expect((await panel({ titleChoice: 'off' })).text()).toContain(
+      'only forced subtitles for this title',
+    )
+    expect((await panel({ titleChoice: 'none' })).text()).toContain('no subtitles for this title')
   })
 
   test('and it can be given back, or the only way is to guess where it was set', async () => {
@@ -367,6 +370,7 @@ describe('a standing choice for this title', () => {
     await flushPromises()
     // On the SERIES, which is the scope the choice was made in.
     expect(api.putPref).toHaveBeenCalledWith({ scope: 'show', key: 'subs', value: '' })
+    expect(api.putPref).toHaveBeenCalledWith({ scope: 'show', key: 'subs.mode', value: '' })
     expect(wrapper.emitted('cleared')).toHaveLength(1)
   })
 })

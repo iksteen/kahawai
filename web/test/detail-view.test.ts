@@ -1935,6 +1935,20 @@ describe('the subtitles section (HUB-24)', () => {
     expect(wrapper.text()).toContain('fra for this title')
   })
 
+  test.each([
+    [[], 'only forced subtitles for this title'],
+    [[{ scope: 'show', key: 'subs.mode', value: 'none' }], 'no subtitles for this title'],
+  ])('and which kind of off it is', async (mode, said) => {
+    vi.mocked(getPrefs).mockResolvedValue({
+      prefs: [{ scope: 'show', key: 'subs', value: 'off' }, ...mode],
+    } as never)
+    vi.mocked(catalogueDetail).mockResolvedValue(
+      film({ kind: 'episode', parent_id: 'show', negotiated: null }) as never,
+    )
+    const { wrapper } = await open(Detail, '/library/films/item/heat')
+    expect(wrapper.text()).toContain(said)
+  })
+
   test('and removing a track re-reads the item', async () => {
     vi.mocked(catalogueDetail).mockResolvedValue(
       withSubs([

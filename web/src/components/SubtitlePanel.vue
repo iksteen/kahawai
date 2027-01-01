@@ -13,6 +13,7 @@ import type { Quota } from '../api/generated/model/quota.ts'
 import type { TrackListing } from '../api/generated/model/trackListing.ts'
 import { notify } from '../composables/notices.ts'
 import { putPref } from '../composables/prefs.ts'
+import { SUBTITLE_MODE } from '../domain/prefs.ts'
 import { quotaLabel } from '../domain/quota.ts'
 import { sentence } from '../domain/refusal.ts'
 import {
@@ -32,7 +33,8 @@ const props = withDefaults(
     /// filtered by it, with a one-click unfiltered retry.
     languages: string[]
     /// A standing choice for THIS title, which beats the language list in
-    /// Settings — so it has to be visible here, and revocable.
+    /// Settings — so it has to be visible here, and revocable. A language, `off`
+    /// for forced lines only, or `none`.
     titleChoice: string
     /// The file's own frame rate, for the drift warning.
     fps?: number | null | undefined
@@ -184,9 +186,15 @@ async function remove(track: TrackListing) {
   }
 }
 
+const TITLE_CHOICES: Record<string, string> = {
+  off: 'only forced subtitles',
+  none: 'no subtitles',
+}
+
 async function followSettings() {
   try {
-    await putPref(props.item.parent_id ?? props.item.id, 'subs', '')
+    const scope = props.item.parent_id ?? props.item.id
+    await Promise.all([putPref(scope, 'subs', ''), putPref(scope, SUBTITLE_MODE, '')])
     emit('cleared')
   } catch (cause) {
     notify(`Could not clear the override: ${sentence(cause)}`)
@@ -228,7 +236,7 @@ const drifts = (candidate: Candidate) =>
         class="flex items-center gap-1 rounded bg-sand/15 px-1.5 py-0.5 font-mono text-[11px] text-sand"
         title="This title overrides your language settings"
       >
-        {{ props.titleChoice === 'off' ? 'no subtitles' : props.titleChoice }} for this title
+        {{ TITLE_CHOICES[props.titleChoice] ?? props.titleChoice }} for this title
         <button
           class="cursor-pointer px-0.5 hover:text-warn"
           type="button"

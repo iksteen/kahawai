@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest'
 import { initialSubtitle, needsBurnRestart } from '../src/domain/track-choice.ts'
+import { forcedSubtitle } from '../src/domain/subtitles.ts'
 import type { PlaybackStreams } from '../src/api/generated/model/playbackStreams.ts'
 import type { TrackListing } from '../src/api/generated/model/trackListing.ts'
 import type { SubtitleKind } from '../src/domain/prefs.ts'
@@ -170,4 +171,41 @@ test('a client-rendered track never asks for a restart', () => {
   for (const delivery of ['text', 'ass', 'overlay', 'none'] as const) {
     expect(needsBurnRestart(sub({ id: 5, delivery }), undefined)).toBe(false)
   }
+})
+
+test('forced lines belong to the audio’s language', () => {
+  // Pulp Fiction: English audio, a German forced track.
+  expect(forcedSubtitle([sub({ id: 1, forced: true, language: 'de' })], 'en')).toBe(null)
+  const subs = [sub({ id: 1 }), sub({ id: 2, forced: true })]
+  expect(forcedSubtitle(subs, 'en')?.id).toBe(2)
+  expect(forcedSubtitle(subs, 'eng')?.id).toBe(2)
+  expect(forcedSubtitle(subs, 'ja')).toBe(null)
+  // A full track is not a stand-in for a missing forced one.
+  expect(forcedSubtitle([sub({ id: 1 })], 'en')).toBe(null)
+})
+
+test('two unknown languages are not a match', () => {
+  for (const unknown of ['und', 'mul', null, undefined, '']) {
+    const subs = [sub({ id: 1, forced: true, language: unknown as string | null })]
+    expect(forcedSubtitle(subs, unknown)).toBe(null)
+    expect(forcedSubtitle(subs, 'en')).toBe(null)
+  }
+})
+
+test('forced lines never cost an encode, and are never commentary', () => {
+  const subs = [
+    sub({ id: 1, forced: true, delivery: 'burn' }),
+    sub({ id: 2, forced: true, delivery: 'none' }),
+    sub({ id: 3, forced: true, commentary: true }),
+  ]
+  expect(forcedSubtitle(subs, 'en')).toBe(null)
+})
+
+test('text before pictures, and pictures before nothing', () => {
+  const pgs = sub({ id: 1, forced: true, format: 'pgs', delivery: 'overlay' })
+  const srt = sub({ id: 2, forced: true })
+  const sdh = sub({ id: 3, forced: true, hearing_impaired: true, delivery: 'ass' })
+  expect(forcedSubtitle([sdh, pgs, srt], 'en')?.id).toBe(2)
+  expect(forcedSubtitle([sdh, pgs], 'en')?.id).toBe(1)
+  expect(forcedSubtitle([sdh], 'en')?.id).toBe(3)
 })

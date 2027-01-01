@@ -1211,7 +1211,10 @@ describe('a restart keeps the choice the viewer made', () => {
         target_duration_secs: 6,
       },
     })
-  const wishes = [{ scope: '', key: 'subs.movies', value: 'en' }]
+  const wishes = [
+    { scope: '', key: 'subs.movies', value: 'en' },
+    { scope: '', key: 'subs.mode.movies', value: 'on' },
+  ]
   const value = (wrapper: ReturnType<typeof mount>) =>
     (wrapper.find('[aria-label="Subtitles"]').element as HTMLSelectElement).value
 
@@ -1232,7 +1235,7 @@ describe('a restart keeps the choice the viewer made', () => {
       item: subbed() as never,
       prefs: wishes as never,
       mediaType: 'movies',
-      carried: { audio: 0, video: 0, subKey: '7' } as never,
+      carried: { audio: 0, video: 0, subPick: '7' } as never,
     })
     expect(value(wrapper)).toBe('7')
   })
@@ -1240,9 +1243,9 @@ describe('a restart keeps the choice the viewer made', () => {
   test('a restart preserves a manual choice over the automatic type order', async () => {
     const { wrapper } = await watching({
       item: subbed() as never,
-      prefs: [...wishes, { scope: '', key: 'subs.kind', value: 'forced' }] as never,
+      prefs: [...wishes, { scope: '', key: 'subs.kind', value: 'sdh' }] as never,
       mediaType: 'movies',
-      carried: { audio: 0, video: 0, subKey: '7' } as never,
+      carried: { audio: 0, video: 0, subPick: '7' } as never,
     })
     expect(value(wrapper)).toBe('7')
   })
@@ -1252,7 +1255,7 @@ describe('a restart keeps the choice the viewer made', () => {
       item: subbed() as never,
       prefs: wishes as never,
       mediaType: 'movies',
-      carried: { audio: 0, video: 0, subKey: '' } as never,
+      carried: { audio: 0, video: 0, subPick: '' } as never,
     })
     expect(value(wrapper)).toBe('')
   })
@@ -1275,7 +1278,7 @@ describe('a restart keeps the choice the viewer made', () => {
           },
         ],
       }) as never,
-      carried: { audio: 0, video: 1, subKey: '' } as never,
+      carried: { audio: 0, video: 1, subPick: '' } as never,
     })
     const select = wrapper.find('[aria-label="Video track"]')
     expect((select.element as HTMLSelectElement).value).toBe('1')
@@ -1293,7 +1296,7 @@ describe('a restart keeps the choice the viewer made', () => {
       item: subbed() as never,
       prefs: wishes as never,
       mediaType: 'movies',
-      carried: { audio: 0, video: 0, subKey: '99' } as never,
+      carried: { audio: 0, video: 0, subPick: '99' } as never,
     })
     expect(value(wrapper)).toBe('3')
   })
@@ -1309,7 +1312,7 @@ describe('a restart keeps the choice the viewer made', () => {
     await scrub(wrapper, 0.9)
     const restart = wrapper.emitted('restart')
     expect(restart).toBeTruthy()
-    expect((restart![0]![3] as { subKey: string }).subKey).toBe('7')
+    expect((restart![0]![3] as { subPick: string }).subPick).toBe('7')
   })
 })
 
@@ -1354,9 +1357,8 @@ describe('choosing subtitles', () => {
   }
 
   test.each([
-    ['forced,sdh,regular', '7'],
-    ['regular,forced,sdh', '8'],
-    ['sdh,regular,forced', '9'],
+    ['regular', '8'],
+    ['sdh', '9'],
   ])('opens with %s subtitles and still allows another manual choice', async (kind, selected) => {
     const { wrapper } = await withSubs(
       [
@@ -1368,41 +1370,18 @@ describe('choosing subtitles', () => {
         mediaType: 'movies',
         prefs: [
           { scope: '', key: 'subs.movies', value: 'en' },
+          { scope: '', key: 'subs.mode.movies', value: 'on' },
           { scope: '', key: 'subs.kind', value: kind },
         ],
       },
     )
     const picker = () => wrapper.get('[aria-label="Subtitles"]').element as HTMLSelectElement
     expect(picker().value).toBe(selected)
-    expect(picker().options).toHaveLength(4)
-    const manual = selected === '7' ? '8' : '7'
+    // Three tracks, off with forced lines, and none.
+    expect(picker().options).toHaveLength(5)
+    const manual = '7'
     await choose(wrapper, manual)
     expect(picker().value).toBe(manual)
-  })
-
-  test.each([
-    { name: 'uses the deployed legacy key', shared: undefined, selected: '7' },
-    { name: 'prefers the shared key', shared: 'sdh,forced,regular', selected: '9' },
-    { name: 'honours an explicit shared default', shared: '', selected: '8' },
-  ])('$name when selecting subtitles', async ({ shared, selected }) => {
-    const { wrapper } = await withSubs(
-      [
-        listing({ id: 7, forced: true }),
-        listing({ id: 8 }),
-        listing({ id: 9, hearing_impaired: true }),
-      ],
-      {
-        mediaType: 'movies',
-        prefs: [
-          { scope: '', key: 'subs.movies', value: 'en' },
-          { scope: '', key: 'web.subs.kind', value: 'forced,sdh,regular' },
-          ...(shared === undefined ? [] : [{ scope: '', key: 'subs.kind', value: shared }]),
-        ],
-      },
-    )
-    expect((wrapper.get('[aria-label="Subtitles"]').element as HTMLSelectElement).value).toBe(
-      selected,
-    )
   })
 
   test('a saved manual track wins over the type order', async () => {
@@ -1410,7 +1389,8 @@ describe('choosing subtitles', () => {
       mediaType: 'movies',
       prefs: [
         { scope: '', key: 'subs.movies', value: 'en' },
-        { scope: '', key: 'subs.kind', value: 'forced,regular,sdh' },
+        { scope: '', key: 'subs.mode.movies', value: 'on' },
+        { scope: '', key: 'subs.kind', value: 'regular' },
         { scope: 'source:heat-copy:1', key: 'subs.track', value: '7' },
       ],
     })
@@ -1422,7 +1402,8 @@ describe('choosing subtitles', () => {
       mediaType: 'movies',
       prefs: [
         { scope: '', key: 'subs.movies', value: 'en' },
-        { scope: '', key: 'subs.kind', value: 'forced,sdh,regular' },
+        { scope: '', key: 'subs.mode.movies', value: 'on' },
+        { scope: '', key: 'subs.kind', value: 'regular' },
       ],
     })
     expect((wrapper.get('[aria-label="Subtitles"]').element as HTMLSelectElement).value).toBe('7')
@@ -1467,6 +1448,117 @@ describe('choosing subtitles', () => {
     const { wrapper } = await withSubs([listing()])
     await choose(wrapper, '')
     expect(api.putPref).toHaveBeenCalledWith({ scope: 'heat', key: 'subs', value: 'off' })
+  })
+
+  /// Two dubs and a forced English track: what shows under "off" depends on
+  /// which one is playing.
+  const picker = (wrapper: ReturnType<typeof mount>) =>
+    wrapper.get('[aria-label="Subtitles"]').element as HTMLSelectElement
+  const labels = (wrapper: ReturnType<typeof mount>) =>
+    [...picker(wrapper).options].map((option) => option.textContent?.trim())
+  const shown = (wrapper: ReturnType<typeof mount>) =>
+    (wrapper.vm as unknown as { trk: { subKey: string } }).trk.subKey
+  const dubbed = (over: Record<string, unknown> = {}) =>
+    watching({
+      item: film({
+        sources: [
+          {
+            streams: {
+              audio: [
+                { language: 'en', codec: 'aac', channels: 2 },
+                { language: 'ja', codec: 'aac', channels: 2 },
+              ],
+              video: [],
+            },
+          },
+        ],
+        negotiated: {
+          subtitles: [
+            listing({ id: 7, language: 'en', forced: true }),
+            listing({ id: 8, language: 'en' }),
+          ],
+        },
+      }) as never,
+      mediaType: 'movies',
+      ...over,
+    })
+
+  test('with nothing set, forced lines show and the selector says it is off', async () => {
+    const { wrapper } = await dubbed()
+    expect(picker(wrapper).value).toBe('')
+    expect(labels(wrapper).slice(0, 2)).toEqual(['Off · forced only (en)', 'None'])
+    expect(shown(wrapper)).toBe('7')
+    // It was not chosen, so nothing is remembered about it.
+    expect(api.putPref).not.toHaveBeenCalled()
+  })
+
+  test('the media type’s mode decides, and keeps the languages', async () => {
+    const languages = { scope: '', key: 'subs.movies', value: 'en' }
+    const mode = (value: string) => ({ scope: '', key: 'subs.mode.movies', value })
+    const on = await dubbed({ prefs: [languages, mode('on')] })
+    expect(shown(on.wrapper)).toBe('8')
+    const forced = await dubbed({ prefs: [languages, mode('forced')] })
+    expect(shown(forced.wrapper)).toBe('7')
+    const none = await dubbed({ prefs: [languages, mode('none')] })
+    expect(picker(none.wrapper).value).toBe('none')
+    expect(shown(none.wrapper)).toBe('')
+  })
+
+  test('a language the file does not have still leaves the forced lines', async () => {
+    const { wrapper } = await dubbed({
+      prefs: [
+        { scope: '', key: 'subs.movies', value: 'nl' },
+        { scope: '', key: 'subs.mode.movies', value: 'on' },
+      ],
+    })
+    expect(picker(wrapper).value).toBe('')
+    expect(shown(wrapper)).toBe('7')
+  })
+
+  test('switching the audio takes the forced lines with it', async () => {
+    const { wrapper } = await dubbed()
+    await wrapper.get('[aria-label="Audio track"]').setValue('1')
+    await flushPromises()
+    expect(shown(wrapper)).toBe('')
+    // Nothing left to withhold, so there is only one way to be off.
+    expect(labels(wrapper)[0]).toBe('Subtitles off')
+    expect(labels(wrapper)).not.toContain('None')
+  })
+
+  test('none is remembered as off, plus which off', async () => {
+    const { wrapper } = await dubbed()
+    await choose(wrapper, 'none')
+    expect(shown(wrapper)).toBe('')
+    // "none" as the choice itself would read as Norwegian to a client that
+    // does not know it.
+    expect(api.putPref).toHaveBeenCalledWith({ scope: 'heat', key: 'subs', value: 'off' })
+    expect(api.putPref).toHaveBeenCalledWith({ scope: 'heat', key: 'subs.mode', value: 'none' })
+    expect(api.putPref).toHaveBeenCalledWith({
+      scope: 'source:heat-copy:1',
+      key: 'subs.track',
+      value: '',
+    })
+    vi.mocked(api.putPref).mockClear()
+    await choose(wrapper, '')
+    expect(shown(wrapper)).toBe('7')
+    expect(api.putPref).toHaveBeenCalledWith({ scope: 'heat', key: 'subs.mode', value: '' })
+  })
+
+  test('a restart carries "off", not the forced track it was showing', async () => {
+    vi.mocked(api.seekSession).mockRejectedValue(new ApiError(404, 'no such session'))
+    const { wrapper, element } = await dubbed()
+    await element.play()
+    await scrub(wrapper, 0.9)
+    const restart = wrapper.emitted('restart')
+    expect(restart).toBeTruthy()
+    const carried = restart![0]![3] as { subPick: string; embeddedSub?: number }
+    expect(carried.subPick).toBe('')
+    expect(carried.embeddedSub).toBeUndefined()
+    // And on Japanese audio the next mount has nothing to show for it.
+    const next = await dubbed({ carried: { audio: 1, video: 0, subPick: '' } })
+    expect(shown(next.wrapper)).toBe('')
+    const none = await dubbed({ carried: { audio: 0, video: 0, subPick: 'none' } })
+    expect(shown(none.wrapper)).toBe('')
   })
 
   test('and picking a burn restarts the pipeline with it', async () => {
