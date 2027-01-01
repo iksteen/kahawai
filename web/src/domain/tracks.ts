@@ -112,19 +112,20 @@ export function subtitleLabel(track: {
   hearing_impaired?: boolean
   commentary?: boolean
 }): string {
-  // An embedded track's own name says what it is when it has one ("English
-  // [SDH]"); the flags say it when it does not, which several English rows
-  // in a row otherwise leave indistinguishable. A download's label is its
-  // release name, which says nothing of the kind and runs long.
+  // An embedded track's own name often says what it is ("English [SDH]"). When
+  // it does not, the flags do: several rows named "English" are otherwise
+  // indistinguishable. A download's label is its release name, which says
+  // nothing of the kind and runs long.
+  const own = track.origin === 'embedded' ? (track.label?.trim() ?? '') : ''
   const kind = [
-    track.forced ? 'forced' : '',
-    track.hearing_impaired ? 'SDH' : '',
-    track.commentary ? 'commentary' : '',
+    track.forced && !/forced/i.test(own) ? 'forced' : '',
+    track.hearing_impaired && !/\b(sdh|cc)\b|hearing/i.test(own) ? 'SDH' : '',
+    track.commentary && !/commentary/i.test(own) ? 'commentary' : '',
   ]
     .filter(Boolean)
     .join(', ')
-  const own = track.origin === 'embedded' ? track.label?.trim() : undefined
-  const name = own ? ` · ${own}` : kind ? ` · ${kind}` : ''
+  const named = own ? ` · ${own}` : ''
+  const name = kind ? `${named} · ${kind}` : named
   const origin =
     track.origin === 'sidecar'
       ? ' · file'

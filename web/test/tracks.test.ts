@@ -68,6 +68,10 @@ test('several English rows are told apart by name, else by what they are', () =>
   )
   expect(subtitleLabel({ ...row, forced: true })).toBe('en · forced · pgs')
   expect(subtitleLabel(row)).toBe('en · pgs')
+  // A name that leaves the kind out does not hide it.
+  expect(subtitleLabel({ ...row, label: 'English', forced: true })).toBe(
+    'en · English · forced · pgs',
+  )
   // A download's label is a release name, not a description.
   expect(
     subtitleLabel({ ...row, origin: 'downloaded', format: 'srt', label: 'Silo.S01E01.WEB' }),
